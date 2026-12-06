@@ -23,11 +23,15 @@
 //! (else [`Staleness::Truncated`]), and the last 4 KiB before
 //! [`EntityIndex::end`] must hash (FNV-1a, 64 bit) to what they did when
 //! indexed (else [`Staleness::Replaced`]). [`update`](EntityIndex::update)
-//! rebuilds a stale index; [`read`](EntityIndex::read) reports
-//! [`IndexError::Stale`].
+//! rebuilds a stale index; [`read`](EntityIndex::read) and
+//! [`read_subtree`] report [`IndexError::Stale`].
 //!
 //! The check is cheap, not exhaustive: a change that keeps the stream at
-//! least as long and leaves those last 4 KiB intact is not detected.
+//! least as long and leaves those last 4 KiB intact is not detected by
+//! `update`. Reading also checks that each line it reads still belongs to
+//! the entity it is listed under (else [`Staleness::Moved`]), so a line
+//! rewritten in place for another entity is not returned as this one's.
+//! A rewrite that keeps the entity is still not detected.
 //!
 //! # Persistence
 //!
@@ -69,6 +73,7 @@ use std::fs::{self, File};
 use std::hash::Hash;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 /// The sidecar's `format` field.
@@ -120,13 +125,15 @@ impl Anchor {
 
 /// Why an index no longer describes its stream.
 ///
-/// New variants may be added in minor releases, so a `match` needs a
-/// wildcard arm.
+/// New variants, and new fields in a variant, may be added in minor
+/// releases, so a `match` needs a wildcard arm and variant patterns need
+/// `..`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Staleness {
     /// The stream is shorter than the indexed part. A missing stream has
     /// length 0.
+    #[non_exhaustive]
     Truncated {
         /// The end of the indexed part.
         end: StreamPosition,
@@ -134,23 +141,69 @@ pub enum Staleness {
         len: u64,
     },
     /// The bytes just before the end of the indexed part changed.
+    #[non_exhaustive]
     Replaced {
         /// The end of the indexed part.
         end: StreamPosition,
     },
     /// A line recorded as skipped now decodes with the index's entity type,
     /// so the entity type changed since the index was built.
+    #[non_exhaustive]
     EntityTypeChanged {
         /// The first skipped line that now decodes.
         at: StreamPosition,
     },
+    /// A line the index lists under an entity now belongs to another
+    /// entity, or no longer has an entity of type `E`, or its position is
+    /// no longer the start of a line: an older line was rewritten in place.
+    /// Found by [`EntityIndex::read`] and
+    /// [`read_subtree`], which check each line they read; not by
+    /// [`EntityIndex::update`], which only checks the anchor window.
+    #[non_exhaustive]
+    Moved {
+        /// The line that changed.
+        at: StreamPosition,
+    },
+}
+
+impl std::fmt::Display for Staleness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Staleness::Truncated { end, len } => write!(
+                f,
+                "the stream is {len} bytes long, shorter than the indexed {} bytes",
+                end.offset()
+            ),
+            Staleness::Replaced { end } => write!(
+                f,
+                "the bytes before byte {} changed since they were indexed",
+                end.offset()
+            ),
+            Staleness::EntityTypeChanged { at } => write!(
+                f,
+                "the skipped line at byte {} now decodes with the entity type",
+                at.offset()
+            ),
+            Staleness::Moved { at } => write!(
+                f,
+                "the line at byte {} belongs to another entity",
+                at.offset()
+            ),
+        }
+    }
 }
 
 /// What [`EntityIndex::update`] did.
+///
+/// New variants, and new fields in a variant, may be added in minor
+/// releases, so a `match` needs a wildcard arm and variant patterns need
+/// `..`.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Update {
     /// The index was current, and the lines appended since were added.
+    #[non_exhaustive]
     Extended {
         /// Lines added to an entity.
         indexed: u64,
@@ -161,6 +214,7 @@ pub enum Update {
         end_moved: bool,
     },
     /// The index was stale and was rebuilt from the start of the stream.
+    #[non_exhaustive]
     Rebuilt {
         /// Why the index was stale.
         reason: Staleness,
@@ -191,8 +245,9 @@ impl Update {
 /// An error from building, updating or reading through an
 /// [`EntityIndex`].
 ///
-/// New variants may be added in minor releases, so a `match` needs a
-/// wildcard arm.
+/// New variants, and new fields in a struct variant, may be added in minor
+/// releases, so a `match` needs a wildcard arm and struct variant patterns
+/// need `..`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum IndexError {
@@ -209,10 +264,12 @@ pub enum IndexError {
 
     /// The index file has a format version this crate does not read.
     #[error("Unsupported index version {found} (expected {expected})")]
+    #[non_exhaustive]
     UnsupportedVersion { found: u64, expected: u64 },
 
     /// The index file was written for a different entity type.
     #[error("Index was built for entity type {found}, not {expected}")]
+    #[non_exhaustive]
     EntityTypeMismatch { found: String, expected: String },
 
     /// The index file lists the same entity twice.
@@ -225,22 +282,63 @@ pub enum IndexError {
     Inconsistent(&'static str),
 
     /// The index no longer describes the stream; see [`Staleness`].
-    #[error("Index is stale: {0:?}")]
+    #[error("Index is stale: {0}")]
     Stale(Staleness),
 }
 
 /// What [`EntityIndex::open_or_build`] did.
+///
+/// New variants, and new fields in a variant, may be added in minor
+/// releases, so a `match` needs a wildcard arm and variant patterns need
+/// `..`.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Opened {
     /// The sidecar was loaded and brought up to date with the stream.
-    Updated(Update),
+    #[non_exhaustive]
+    Updated {
+        /// What the update did.
+        update: Update,
+        /// Whether the sidecar was saved.
+        save: Saved,
+    },
     /// The sidecar could not be used, so the index was built from the
     /// stream.
-    Built(Unusable),
+    #[non_exhaustive]
+    Built {
+        /// Why the sidecar could not be used.
+        reason: Unusable,
+        /// Whether the sidecar was saved.
+        save: Saved,
+    },
+}
+
+/// Whether [`EntityIndex::open_or_build`] saved the sidecar.
+///
+/// New variants may be added in minor releases, so a `match` needs a
+/// wildcard arm.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Saved {
+    /// The index changed, and the sidecar was written.
+    Written,
+    /// The index did not change, so the sidecar was not written.
+    NotNeeded,
+    /// The stream is missing, so no sidecar was written and an existing
+    /// one was left as it is.
+    Skipped,
+    /// The index changed, but saving failed (or checking whether the
+    /// stream exists failed). The sidecar is unchanged, and the returned
+    /// index is still current; the next `open_or_build` tries again.
+    Failed(IndexError),
 }
 
 /// Why [`EntityIndex::open_or_build`] could not use the sidecar.
+///
+/// New variants may be added in minor releases, so a `match` needs a
+/// wildcard arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Unusable {
     /// There was no sidecar.
     Missing,
@@ -345,6 +443,62 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// Numbers the temporary files of [`EntityIndex::save`] within a process.
+static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Decode `line`, which the index lists under `entity`. `Ok(None)` if the
+/// line belongs to another entity: it decodes to a different one, or does
+/// not decode and its entity peeks as a different one or not as `E` at all.
+/// A line whose entity still matches but that does not decode is an inner
+/// [`ReadError::Deserialization`].
+fn decode_indexed<E, V, S, Q>(line: &[u8], entity: &Q) -> Result<Option<Fact<E, V, S>>, ReadError>
+where
+    E: DeserializeOwned + Borrow<Q>,
+    Q: Eq + ?Sized,
+    V: DeserializeOwned,
+    S: DeserializeOwned,
+{
+    match Fact::<E, V, S>::decode_bytes(line) {
+        Ok(fact) if fact.entity().borrow() == entity => Ok(Some(fact)),
+        Ok(_) => Ok(None),
+        Err(e) => match peek_entity_bytes::<E>(line) {
+            Ok(found) if found.borrow() == entity => Err(ReadError::Deserialization(e)),
+            _ => Ok(None),
+        },
+    }
+}
+
+/// Read `entity`'s lines at `positions` with [`decode_indexed`]. A line that
+/// belongs to another entity, or a position that is no longer the start of
+/// a line, fails the whole read with [`Staleness::Moved`]. The only inner
+/// error left is [`ReadError::Deserialization`].
+// The nested result is the point: outer for the stream, inner per line.
+#[allow(clippy::type_complexity)]
+fn read_indexed<E, V, S, Q>(
+    reader: &mut BufReader<File>,
+    positions: &[StreamPosition],
+    entity: &Q,
+) -> Result<Vec<Result<Fact<E, V, S>, ReadError>>, IndexError>
+where
+    E: DeserializeOwned + Borrow<Q>,
+    Q: Eq + ?Sized,
+    V: DeserializeOwned,
+    S: DeserializeOwned,
+{
+    let items = lines_at(reader, positions, |line| decode_indexed(line, entity))?;
+    positions
+        .iter()
+        .zip(items)
+        .map(|(&at, item)| match item {
+            Ok(Some(fact)) => Ok(Ok(fact)),
+            Ok(None) | Err(ReadError::InvalidPosition(_)) => {
+                Err(IndexError::Stale(Staleness::Moved { at }))
+            }
+            Err(e) => Ok(Err(e)),
+        })
+        .collect()
 }
 
 /// The positions of each entity's lines in a fact stream.
@@ -477,11 +631,13 @@ where
     /// Save the index to `sidecar`, replacing it atomically.
     ///
     /// The sidecar is one JSON object (format version 1). It is written to
-    /// `<sidecar>.tmp.<process id>`, flushed to disk, and renamed over
-    /// `sidecar`, so a reader sees either the old sidecar or the new one,
-    /// and a crash leaves at worst a stray temporary file, which is
-    /// ignored. The directory is not flushed, and no lock is taken: save
-    /// from one thread at a time.
+    /// `<sidecar>.tmp.<process id>.<sequence>`, flushed to disk, and renamed
+    /// over `sidecar`, so a reader sees either the old sidecar or the new
+    /// one, and a crash leaves at worst a stray temporary file, which is
+    /// ignored. The sequence number is unique within the process, so saves
+    /// from several threads or processes do not share a temporary file; no
+    /// lock is taken, and the last rename wins. The directory is not
+    /// flushed.
     ///
     /// # Errors
     ///
@@ -489,8 +645,9 @@ where
     pub fn save(&self, sidecar: impl AsRef<Path>) -> Result<(), IndexError> {
         let sidecar = sidecar.as_ref();
         let bytes = self.sidecar_bytes()?;
+        let sequence = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let mut tmp = sidecar.as_os_str().to_owned();
-        tmp.push(format!(".tmp.{}", std::process::id()));
+        tmp.push(format!(".tmp.{}.{sequence}", std::process::id()));
         let tmp = PathBuf::from(tmp);
 
         let result = write_synced(&tmp, &bytes).and_then(|()| fs::rename(&tmp, sidecar));
@@ -507,36 +664,53 @@ where
     /// is [`Opened::Updated`]. If it is missing or cannot be loaded, the
     /// index is [built](Self::build) and the result is [`Opened::Built`]
     /// with the reason. The sidecar is saved when the index changed: after
-    /// a build, or an update that [changed](Update::changed) it.
+    /// a build, or an update that [changed](Update::changed) it. Either
+    /// variant reports what happened to the sidecar as a [`Saved`].
     ///
     /// A missing stream is treated as empty, and then no sidecar is
-    /// written, on either path: the empty index is returned, and an
-    /// existing sidecar is left as it is. So a stream whose directory does
-    /// not exist is not an error.
+    /// written, on either path ([`Saved::Skipped`]): the empty index is
+    /// returned, and an existing sidecar is left as it is. So a stream
+    /// whose directory does not exist is not an error.
+    ///
+    /// A failed save does not fail the call: the index is current, so it
+    /// is returned with [`Saved::Failed`], and the sidecar is unchanged.
     ///
     /// # Errors
     ///
-    /// [`IndexError::Io`] if the stream cannot be read or the sidecar
-    /// cannot be saved.
+    /// [`IndexError::Io`] if the stream cannot be read.
     pub fn open_or_build(stream: impl AsRef<Path>) -> Result<(Self, Opened), IndexError> {
         let stream = stream.as_ref();
         let sidecar = Self::sidecar_path(stream);
-        let (index, opened, changed) = match Self::load(&sidecar) {
+        let (index, loaded) = match Self::load(&sidecar) {
             Ok(mut index) => {
                 let update = index.update(stream)?;
-                (index, Opened::Updated(update), update.changed())
+                (index, Ok(update))
             }
             Err(e) => {
                 let unusable = match e {
                     IndexError::Io(e) if e.kind() == io::ErrorKind::NotFound => Unusable::Missing,
                     e => Unusable::Unreadable(e),
                 };
-                (Self::build(stream)?, Opened::Built(unusable), true)
+                (Self::build(stream)?, Err(unusable))
             }
         };
-        if changed && stream.try_exists()? {
-            index.save(&sidecar)?;
-        }
+        let changed = loaded.as_ref().map_or(true, Update::changed);
+        let save = if !changed {
+            Saved::NotNeeded
+        } else {
+            match stream.try_exists() {
+                Ok(false) => Saved::Skipped,
+                Ok(true) => match index.save(&sidecar) {
+                    Ok(()) => Saved::Written,
+                    Err(e) => Saved::Failed(e),
+                },
+                Err(e) => Saved::Failed(IndexError::Io(e)),
+            }
+        };
+        let opened = match loaded {
+            Ok(update) => Opened::Updated { update, save },
+            Err(reason) => Opened::Built { reason, save },
+        };
         Ok((index, opened))
     }
 
@@ -567,37 +741,88 @@ where
     /// had when the update started, so it finishes even while a writer
     /// keeps appending.
     ///
-    /// On error, the index is left as it was before the call, or empty if
-    /// the error came while rebuilding.
+    /// If the stream changes between the check and the scan so that
+    /// [`end`](Self::end) is no longer the start of a line, the index is
+    /// rebuilt once, with [`Staleness::Truncated`] if the stream is now
+    /// shorter than `end` and [`Staleness::Replaced`] otherwise.
+    ///
+    /// The update only checks the anchor window, not every line; a line
+    /// rewritten in place further back is found by [`read`](Self::read)
+    /// ([`Staleness::Moved`]).
+    ///
+    /// On error, the index is left as it was before the call: lines are
+    /// collected first and added only once the scan has finished, and a
+    /// rebuild works on a fresh index that replaces this one only on
+    /// success.
     pub fn update(&mut self, stream: impl AsRef<Path>) -> Result<Update, IndexError> {
-        let (file, len) = open_stream(stream.as_ref())?;
+        let stream = stream.as_ref();
+        let (file, len) = open_stream(stream)?;
         let mut reason = self.staleness(file.as_ref(), len)?;
         if reason.is_none() && !self.skipped_verified {
             if let Some(file) = &file {
                 reason = self.entity_type_changed(file)?;
             }
         }
-        self.skipped_verified = true;
-        if reason.is_some() {
-            *self = Self::empty();
-        }
+        self.finish_update(stream, file, len, reason)
+    }
 
+    /// The rest of [`update`](Self::update) once the stream at `stream` was
+    /// opened as `file` (`None` if missing) with length `len` and checked:
+    /// `reason` is why the index is stale, if it is. Rebuilds once if the
+    /// scan finds that `end` is no longer a line start.
+    fn finish_update(
+        &mut self,
+        stream: &Path,
+        file: Option<File>,
+        len: u64,
+        reason: Option<Staleness>,
+    ) -> Result<Update, IndexError> {
+        if let Some(reason) = reason {
+            return self.rebuild(file, len, reason);
+        }
         let end_before = self.end;
-        let (indexed, skipped) = match file {
+        let scanned = match file {
             Some(file) => self.scan(file, len)?,
+            None => Some((0, 0)),
+        };
+        let Some((indexed, skipped)) = scanned else {
+            // The stream changed after the check.
+            let (file, len) = open_stream(stream)?;
+            let end = self.end;
+            let reason = if len < end.offset() {
+                Staleness::Truncated { end, len }
+            } else {
+                Staleness::Replaced { end }
+            };
+            return self.rebuild(file, len, reason);
+        };
+        self.skipped_verified = true;
+        Ok(Update::Extended {
+            indexed,
+            skipped,
+            end_moved: self.end != end_before,
+        })
+    }
+
+    /// Replace the index with one built from `file` (length `len`), for
+    /// `reason`. Nothing changes on error.
+    fn rebuild(
+        &mut self,
+        file: Option<File>,
+        len: u64,
+        reason: Staleness,
+    ) -> Result<Update, IndexError> {
+        let mut fresh = Self::empty();
+        let (indexed, skipped) = match file {
+            // The start is always a line start, so `None` cannot happen.
+            Some(file) => fresh.scan(file, len)?.ok_or(IndexError::Stale(reason))?,
             None => (0, 0),
         };
-        Ok(match reason {
-            None => Update::Extended {
-                indexed,
-                skipped,
-                end_moved: self.end != end_before,
-            },
-            Some(reason) => Update::Rebuilt {
-                reason,
-                indexed,
-                skipped,
-            },
+        *self = fresh;
+        Ok(Update::Rebuilt {
+            reason,
+            indexed,
+            skipped,
         })
     }
 
@@ -629,10 +854,21 @@ where
     /// [`OpenFact`]'s value type `Attr<V>` to tolerate
     /// attributes this reader does not know.
     ///
+    /// Each line read is checked to still belong to `entity`: decoded, or,
+    /// if it does not decode, by peeking its entity. Each position is also
+    /// checked to still be the start of a line. This catches a line
+    /// rewritten in place before the anchor window, which the staleness
+    /// check misses. So the only inner error is
+    /// [`ReadError::Deserialization`]; unlike
+    /// [`read_facts_at`](crate::read_facts_at), a bad position is never an
+    /// inner [`ReadError::InvalidPosition`].
+    ///
     /// # Errors
     ///
-    /// [`IndexError::Stale`] if the stream no longer matches the index, and
-    /// [`IndexError::Io`] if it cannot be read.
+    /// [`IndexError::Stale`] if the stream no longer matches the index
+    /// ([`Staleness::Moved`] if a line read belongs to another entity or a
+    /// position is no longer a line start), and [`IndexError::Io`] if it
+    /// cannot be read.
     // The nested result is the point: outer for the stream, inner per line.
     #[allow(clippy::type_complexity)]
     pub fn read<V, S, Q>(
@@ -655,9 +891,7 @@ where
             return Ok(Vec::new());
         };
         let mut reader = BufReader::new(file);
-        Ok(lines_at(&mut reader, self.positions(entity), |line| {
-            Fact::decode_bytes(line).map_err(ReadError::Deserialization)
-        })?)
+        read_indexed(&mut reader, self.positions(entity), entity)
     }
 
     /// Just past the last complete line indexed: where the next
@@ -714,15 +948,20 @@ where
     }
 
     /// Add the complete lines from `end` up to (about) `len`. Returns the
-    /// number of lines indexed and skipped. Nothing changes on error.
-    fn scan(&mut self, file: File, len: u64) -> Result<(u64, u64), IndexError> {
-        let mut cursor = LineCursor::open_at(file, self.end).map_err(|e| match e {
-            ReadError::Io(e) => IndexError::Io(e),
-            ReadError::Deserialization(e) => IndexError::Json(e),
-            ReadError::InvalidPosition(_) => {
-                IndexError::Stale(Staleness::Replaced { end: self.end })
-            }
-        })?;
+    /// number of lines indexed and skipped, or `None` (changing nothing) if
+    /// `end` is no longer a line start of `file`.
+    ///
+    /// Nothing changes on error: the lines are collected first and added
+    /// only after the scan and the new anchor succeeded. A test cannot
+    /// inject an error after some lines were read without a faulty
+    /// reader, so this is by construction rather than tested.
+    fn scan(&mut self, file: File, len: u64) -> Result<Option<(u64, u64)>, IndexError> {
+        let mut cursor = match LineCursor::open_at(file, self.end) {
+            Ok(cursor) => cursor,
+            Err(ReadError::InvalidPosition(_)) => return Ok(None),
+            Err(ReadError::Io(e)) => return Err(IndexError::Io(e)),
+            Err(ReadError::Deserialization(e)) => return Err(IndexError::Json(e)),
+        };
 
         let mut lines = Vec::new();
         while cursor.position().offset() < len {
@@ -758,7 +997,7 @@ where
         self.indexed += indexed;
         self.end = end;
         self.anchor = anchor;
-        Ok((indexed, skipped))
+        Ok(Some((indexed, skipped)))
     }
 
     fn push(&mut self, entity: E, at: StreamPosition) {
@@ -774,7 +1013,11 @@ where
 
 /// An entity and everything it owns, transitively, as read by
 /// [`read_subtree`].
+///
+/// New fields may be added in minor releases: read the fields directly, or
+/// use `..` when destructuring.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Subtree<E, V: RefSchema<E>, S> {
     /// The facts of every entity in [`entities`](Self::entities), in log
     /// order.
@@ -830,8 +1073,10 @@ pub struct Subtree<E, V: RefSchema<E>, S> {
 ///
 /// # Errors
 ///
-/// [`IndexError::Stale`] if the stream no longer matches the index, and
-/// [`IndexError::Io`] if it cannot be read.
+/// [`IndexError::Stale`] if the stream no longer matches the index
+/// ([`Staleness::Moved`] if a line read belongs to another entity or a
+/// position is no longer a line start, checked as in
+/// [`EntityIndex::read`]), and [`IndexError::Io`] if it cannot be read.
 pub fn read_subtree<E, V, S>(
     index: &EntityIndex<E>,
     stream: impl AsRef<Path>,
@@ -850,30 +1095,30 @@ where
     let mut entities = vec![root.clone()];
     let mut undecodable = Vec::new();
     let mut read: Vec<(StreamPosition, OpenFact<E, V, S>)> = Vec::new();
+    // Each entity's facts are observed as a block, not in log order. That
+    // gives the same index as a log-order fold: an edge is keyed by its
+    // parent, and its liveness depends only on the parent's own facts,
+    // which are observed in log order.
+    let mut refs = RefIndex::<E, V>::new();
     // Not stale, so a missing stream means an empty index: nothing to read.
     if let Some(file) = file {
         let mut reader = BufReader::new(file);
         let mut visited: HashSet<E> = HashSet::from([root.clone()]);
-        // Edge liveness depends only on the parent's own facts, so
-        // observing each entity's facts as a block is enough here.
-        let mut walk = RefIndex::<E, V>::new();
         let mut next = 0;
         while let Some(entity) = entities.get(next).cloned() {
             next += 1;
             let positions = index.positions(&entity);
-            let decoded = lines_at(&mut reader, positions, |line| {
-                Fact::decode_bytes(line).map_err(ReadError::Deserialization)
-            })?;
+            let decoded = read_indexed(&mut reader, positions, &entity)?;
             for (&at, fact) in positions.iter().zip(decoded) {
                 match fact {
                     Ok(fact) => {
-                        walk.observe_open(&fact);
+                        refs.observe_open(&fact);
                         read.push((at, fact));
                     }
                     Err(_) => undecodable.push(at),
                 }
             }
-            for target in walk.component_targets(&entity) {
+            for target in refs.component_targets(&entity) {
                 if visited.insert(target.clone()) {
                     entities.push(target.clone());
                 }
@@ -885,10 +1130,6 @@ where
     read.sort_unstable_by_key(|(at, _)| *at);
     undecodable.sort_unstable();
     let facts: Vec<_> = read.into_iter().map(|(_, fact)| fact).collect();
-    let mut refs = RefIndex::new();
-    for fact in &facts {
-        refs.observe_open(fact);
-    }
     let _ = refs.take_changed_parents();
     Ok(Subtree {
         facts,
@@ -1237,9 +1478,15 @@ mod tests {
         bytes[2] = b'z';
         std::fs::write(path, &bytes).unwrap();
         assert_eq!(index.update(path).unwrap(), extended(0, 0, false));
-        // The stale position still points at the changed line.
-        let first = index.read::<Song, String, str>(path, "a").unwrap();
-        assert_eq!(first[0].as_ref().unwrap().entity(), "z");
+        // Reading notices: the indexed line now belongs to "z".
+        let first = index.read::<Song, String, str>(path, "a");
+        assert!(
+            matches!(
+                first,
+                Err(IndexError::Stale(Staleness::Moved { at })) if at == StreamPosition::START
+            ),
+            "{first:?}"
+        );
 
         // The same change inside the window is detected.
         let last = bytes.len() - lines[99].len();
@@ -1253,6 +1500,223 @@ mod tests {
             }
         ));
         assert_eq!(index, Index::build(path).unwrap());
+    }
+
+    /// A stream whose first line is `first`, followed by more than 4 KiB
+    /// of `b` lines, so the first line is outside the anchor window.
+    fn long_stream_starting_with(path: &Path, first: &str) {
+        let mut lines = vec![first.to_owned()];
+        lines.extend((0..100).map(|n| line("b", n)));
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        write_lines(path, &refs);
+        assert!(file_len(path).offset() > ANCHOR_WINDOW + first.len() as u64);
+    }
+
+    #[test]
+    fn read_of_a_line_rewritten_in_place_outside_the_window_is_moved() {
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        long_stream_starting_with(path, &line("a", 1));
+        let index = Index::build(path).unwrap();
+
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[2] = b'z';
+        std::fs::write(path, &bytes).unwrap();
+
+        let read = index.read::<Song, String, str>(path, "a");
+        assert!(
+            matches!(read, Err(IndexError::Stale(Staleness::Moved { at })) if at == pos(0)),
+            "{read:?}"
+        );
+        // Other entities still read.
+        assert_eq!(
+            index.read::<Song, String, str>(path, "b").unwrap().len(),
+            100
+        );
+    }
+
+    #[test]
+    fn read_of_a_rewritten_line_that_does_not_decode_is_still_moved() {
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        let unknown = format!("[\"a\",{{\"t\":\"Rating\",\"v\":5}},\"{TS}\",\"bob\",\"Assert\"]\n");
+        long_stream_starting_with(path, &unknown);
+        let index = Index::build(path).unwrap();
+        // Before the rewrite: an inner decode error for "a".
+        let items = index.read::<Song, String, str>(path, "a").unwrap();
+        assert!(matches!(items[..], [Err(ReadError::Deserialization(_))]));
+
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[2] = b'z';
+        std::fs::write(path, &bytes).unwrap();
+        let read = index.read::<Song, String, str>(path, "a");
+        assert!(
+            matches!(read, Err(IndexError::Stale(Staleness::Moved { at })) if at == pos(0)),
+            "{read:?}"
+        );
+    }
+
+    /// An in-place rewrite outside the anchor window moves a line start:
+    /// the indexed position is now mid-line, which fails the whole read.
+    #[test]
+    fn read_of_a_position_that_is_no_longer_a_line_start_is_moved() {
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        let (first, second) = (line("a", 1), line("a", 22));
+        long_stream_starting_with(path, &format!("{first}{second}"));
+        let index = Index::build(path).unwrap();
+        let shifted = pos(first.len());
+        assert_eq!(index.positions("a"), &[pos(0), shifted]);
+
+        // Same length, but the second line now starts one byte later.
+        let rewrite = format!("{}{}", line("a", 11), line("a", 2));
+        assert_eq!(rewrite.len(), first.len() + second.len());
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[..rewrite.len()].copy_from_slice(rewrite.as_bytes());
+        std::fs::write(path, &bytes).unwrap();
+        assert_eq!(index.clone().update(path).unwrap(), extended(0, 0, false));
+
+        let read = index.read::<Song, String, str>(path, "a");
+        assert!(
+            matches!(read, Err(IndexError::Stale(Staleness::Moved { at })) if at == shifted),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn staleness_displays_readably() {
+        let stale = IndexError::Stale(Staleness::Moved { at: pos(7) });
+        assert_eq!(
+            stale.to_string(),
+            "Index is stale: the line at byte 7 belongs to another entity"
+        );
+        let truncated = Staleness::Truncated {
+            end: pos(10),
+            len: 3,
+        };
+        assert_eq!(
+            truncated.to_string(),
+            "the stream is 3 bytes long, shorter than the indexed 10 bytes"
+        );
+    }
+
+    /// The stream shrinks after the staleness check passed, so `end` is no
+    /// longer a line start when the scan opens there: the scan rebuilds.
+    #[test]
+    fn scan_past_the_end_after_the_check_rebuilds_as_truncated() {
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        write_lines(path, &[&line("a", 1), &line("b", 1), &line("c", 1)]);
+        let mut index = Index::build(path).unwrap();
+        let end = index.end();
+
+        write_lines(path, &[&line("d", 1)]);
+        let (file, len) = open_stream(path).unwrap();
+        let update = index.finish_update(path, file, len, None).unwrap();
+
+        assert_eq!(
+            update,
+            Update::Rebuilt {
+                reason: Staleness::Truncated {
+                    end,
+                    len: line("d", 1).len() as u64
+                },
+                indexed: 1,
+                skipped: 0
+            }
+        );
+        assert_eq!(index, Index::build(path).unwrap());
+    }
+
+    #[test]
+    fn scan_mid_line_after_the_check_rebuilds_as_replaced() {
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        write_lines(path, &[&line("a", 1), &line("b", 1)]);
+        let mut index = Index::build(path).unwrap();
+        let end = index.end();
+
+        // One long line: `end` now falls inside it.
+        let long = line(&"x".repeat(200), 1);
+        write_lines(path, &[&long]);
+        let (file, len) = open_stream(path).unwrap();
+        let update = index.finish_update(path, file, len, None).unwrap();
+
+        assert_eq!(
+            update,
+            Update::Rebuilt {
+                reason: Staleness::Replaced { end },
+                indexed: 1,
+                skipped: 0
+            }
+        );
+        assert_eq!(index, Index::build(path).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_stream_leaves_the_index_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        write_lines(path, &[&line("a", 1)]);
+        let mut index = Index::build(path).unwrap();
+        let before = index.clone();
+        append(path, line("b", 1).as_bytes());
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(path).is_ok() {
+            // Running with privileges that bypass permissions.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+        let update = index.update(path);
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(matches!(update, Err(IndexError::Io(_))), "{update:?}");
+        assert_eq!(index, before);
+    }
+
+    /// An error while scanning (here: the stream is a directory, which
+    /// opens but cannot be read) leaves the index as it was.
+    #[cfg(unix)]
+    #[test]
+    fn an_error_while_scanning_leaves_the_index_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("a-child-so-the-directory-has-a-size"), b"x").unwrap();
+        if std::fs::metadata(&path).unwrap().len() == 0 {
+            // A file system that reports directories as empty: no scan.
+            return;
+        }
+        let mut index = Index::empty();
+        let update = index.update(&path);
+        assert!(matches!(update, Err(IndexError::Io(_))), "{update:?}");
+        assert_eq!(index, Index::empty());
+        assert!(index.skipped_verified);
+    }
+
+    #[test]
+    fn concurrent_saves_of_one_sidecar_do_not_collide() {
+        let (_dir, path) = stream_dir();
+        let sidecar = Index::sidecar_path(&path);
+        let index = Index::build(&path).unwrap();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..200 {
+                            index.save(&sidecar).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        assert_eq!(Index::load(&sidecar).unwrap(), index);
     }
 
     #[test]
@@ -1599,6 +2063,41 @@ mod tests {
         }
     }
 
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Build at `k1`, update at `k2`, update at the full stream: the
+        /// same as one build, and never a rebuild.
+        #[test]
+        fn chained_updates_at_two_splits_equal_build(
+            s in stream(12),
+            a in any::<prop::sample::Index>(),
+            b in any::<prop::sample::Index>(),
+        ) {
+            let (bytes, _) = render(&s);
+            let (k1, k2) = {
+                let (x, y) = (a.index(bytes.len() + 1), b.index(bytes.len() + 1));
+                (x.min(y), x.max(y))
+            };
+            let temp = NamedTempFile::new().unwrap();
+            let path = temp.path();
+            std::fs::write(path, &bytes).unwrap();
+            let full = Index::build(path).unwrap();
+
+            std::fs::write(path, &bytes[..k1]).unwrap();
+            let mut index = Index::build(path).unwrap();
+            append(path, &bytes[k1..k2]);
+            let first = index.update(path).unwrap();
+            prop_assert!(matches!(first, Update::Extended { .. }), "k1 = {}, k2 = {}: {:?}", k1, k2, first);
+            append(path, &bytes[k2..]);
+            let second = index.update(path).unwrap();
+            prop_assert!(matches!(second, Update::Extended { .. }), "k1 = {}, k2 = {}: {:?}", k1, k2, second);
+
+            prop_assert_eq!(&index, &full, "k1 = {}, k2 = {}", k1, k2);
+            prop_assert_eq!(index.sidecar_bytes().unwrap(), full.sidecar_bytes().unwrap());
+        }
+    }
+
     // ------------------------------------------------------------------
     // Persistence
     // ------------------------------------------------------------------
@@ -1885,7 +2384,10 @@ mod tests {
         assert!(
             matches!(
                 opened,
-                Opened::Built(Unusable::Unreadable(IndexError::Inconsistent(_)))
+                Opened::Built {
+                    reason: Unusable::Unreadable(IndexError::Inconsistent(_)),
+                    save: Saved::Written,
+                }
             ),
             "{opened:?}"
         );
@@ -1901,7 +2403,13 @@ mod tests {
         let (_dir, path) = stream_dir();
         let (index, opened) = Index::open_or_build(&path).unwrap();
         assert!(
-            matches!(opened, Opened::Built(Unusable::Missing)),
+            matches!(
+                opened,
+                Opened::Built {
+                    reason: Unusable::Missing,
+                    save: Saved::Written
+                }
+            ),
             "{opened:?}"
         );
         assert_eq!(index, Index::build(&path).unwrap());
@@ -1914,7 +2422,13 @@ mod tests {
         let path = dir.path().join("missing.stream");
         let (index, opened) = Index::open_or_build(&path).unwrap();
         assert!(
-            matches!(opened, Opened::Built(Unusable::Missing)),
+            matches!(
+                opened,
+                Opened::Built {
+                    reason: Unusable::Missing,
+                    save: Saved::Skipped
+                }
+            ),
             "{opened:?}"
         );
         assert_eq!(index.end(), StreamPosition::START);
@@ -1931,7 +2445,13 @@ mod tests {
         let path = dir.path().join("no-such-dir").join("facts.stream");
         let (index, opened) = Index::open_or_build(&path).unwrap();
         assert!(
-            matches!(opened, Opened::Built(Unusable::Missing)),
+            matches!(
+                opened,
+                Opened::Built {
+                    reason: Unusable::Missing,
+                    save: Saved::Skipped
+                }
+            ),
             "{opened:?}"
         );
         assert_eq!(index.end(), StreamPosition::START);
@@ -1951,10 +2471,13 @@ mod tests {
         assert!(
             matches!(
                 opened,
-                Opened::Updated(Update::Rebuilt {
-                    reason: Staleness::Truncated { len: 0, .. },
-                    ..
-                })
+                Opened::Updated {
+                    update: Update::Rebuilt {
+                        reason: Staleness::Truncated { len: 0, .. },
+                        ..
+                    },
+                    save: Saved::Skipped,
+                }
             ),
             "{opened:?}"
         );
@@ -1976,7 +2499,7 @@ mod tests {
         std::fs::write(&sidecar, json.to_string()).unwrap();
         let (index, opened) = Index::open_or_build(&path).unwrap();
         assert!(
-            matches!(opened, Opened::Updated(u) if u == extended(0, 0, false)),
+            matches!(opened, Opened::Updated { update, save: Saved::NotNeeded } if update == extended(0, 0, false)),
             "{opened:?}"
         );
         assert!(std::fs::read_to_string(&sidecar).unwrap().contains("probe"));
@@ -1986,7 +2509,7 @@ mod tests {
         append(&path, line("c", 1).as_bytes());
         let (index, opened) = Index::open_or_build(&path).unwrap();
         assert!(
-            matches!(opened, Opened::Updated(u) if u == extended(1, 0, true)),
+            matches!(opened, Opened::Updated { update, save: Saved::Written } if update == extended(1, 0, true)),
             "{opened:?}"
         );
         assert_eq!(index, Index::build(&path).unwrap());
@@ -1999,7 +2522,7 @@ mod tests {
         append(&path, b"\n\n");
         let (index, opened) = Index::open_or_build(&path).unwrap();
         assert!(
-            matches!(opened, Opened::Updated(u) if u == extended(0, 0, true)),
+            matches!(opened, Opened::Updated { update, save: Saved::Written } if update == extended(0, 0, true)),
             "{opened:?}"
         );
         assert_eq!(Index::load(&sidecar).unwrap().end(), index.end());
@@ -2008,7 +2531,13 @@ mod tests {
         write_lines(&path, &[&line("z", 1), &line("y", 1), &line("x", 1)]);
         let (index, opened) = Index::open_or_build(&path).unwrap();
         assert!(
-            matches!(opened, Opened::Updated(Update::Rebuilt { .. })),
+            matches!(
+                opened,
+                Opened::Updated {
+                    update: Update::Rebuilt { .. },
+                    save: Saved::Written
+                }
+            ),
             "{opened:?}"
         );
         assert_eq!(index, Index::build(&path).unwrap());
@@ -2040,7 +2569,13 @@ mod tests {
 
             let (index, opened) = Index::open_or_build(&path).unwrap();
             assert!(
-                matches!(opened, Opened::Built(Unusable::Unreadable(_))),
+                matches!(
+                    opened,
+                    Opened::Built {
+                        reason: Unusable::Unreadable(_),
+                        save: Saved::Written
+                    }
+                ),
                 "{name}: {opened:?}"
             );
             assert_eq!(index, built, "{name}");
@@ -2060,11 +2595,17 @@ mod tests {
 
         let (_, opened) = Index::open_or_build(&path).unwrap();
         assert!(
-            matches!(opened, Opened::Built(Unusable::Missing)),
+            matches!(
+                opened,
+                Opened::Built {
+                    reason: Unusable::Missing,
+                    ..
+                }
+            ),
             "{opened:?}"
         );
         let (index, opened) = Index::open_or_build(&path).unwrap();
-        assert!(matches!(opened, Opened::Updated(_)), "{opened:?}");
+        assert!(matches!(opened, Opened::Updated { .. }), "{opened:?}");
         assert_eq!(index, Index::build(&path).unwrap());
         assert_eq!(std::fs::read(&stray).unwrap(), b"{\"half\": ");
     }
@@ -2105,7 +2646,19 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(matches!(saved, Err(IndexError::Io(_))), "{saved:?}");
-        assert!(matches!(opened, Err(IndexError::Io(_))), "{opened:?}");
+        // The good index is still returned; the failed save is reported.
+        let (opened_index, opened) = opened.unwrap();
+        assert!(
+            matches!(
+                opened,
+                Opened::Updated {
+                    update: Update::Extended { .. },
+                    save: Saved::Failed(IndexError::Io(_)),
+                }
+            ),
+            "{opened:?}"
+        );
+        assert_eq!(opened_index, Index::build(&path).unwrap());
         assert_eq!(std::fs::read(&sidecar).unwrap(), old);
     }
 
@@ -2125,7 +2678,10 @@ mod tests {
             std::fs::write(&sidecar, &sidecar_bytes[..k]).unwrap();
 
             let (index, opened) = Index::open_or_build(&path).unwrap();
-            prop_assert!(matches!(opened, Opened::Built(Unusable::Unreadable(_))), "k = {}: {:?}", k, opened);
+            prop_assert!(
+                matches!(opened, Opened::Built { reason: Unusable::Unreadable(_), save: Saved::Written }),
+                "k = {}: {:?}", k, opened
+            );
             prop_assert_eq!(&index, &built);
             prop_assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_bytes);
         }
@@ -2423,6 +2979,42 @@ mod tests {
             );
         }
 
+        /// As for `EntityIndex::read`: a rewrite outside the anchor window
+        /// that leaves an indexed position mid-line fails the subtree read.
+        #[test]
+        fn a_position_that_is_no_longer_a_line_start_is_moved() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("facts.stream");
+            let (first, second) = (
+                tree_line(&assert(1, Val::At(1))),
+                tree_line(&assert(1, Val::At(22))),
+            );
+            let mut lines = vec![first.clone(), second.clone()];
+            lines.extend((0..100).map(|n| tree_line(&assert(2, Val::At(n)))));
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            write_lines(&path, &refs);
+            assert!(file_len(&path).offset() > ANCHOR_WINDOW + (first.len() + second.len()) as u64);
+            let index = EntityIndex::<Id>::build(&path).unwrap();
+            let shifted = pos(first.len());
+            assert_eq!(index.positions(&1), &[pos(0), shifted]);
+
+            let rewrite = format!(
+                "{}{}",
+                tree_line(&assert(1, Val::At(11))),
+                tree_line(&assert(1, Val::At(2)))
+            );
+            assert_eq!(rewrite.len(), first.len() + second.len());
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[..rewrite.len()].copy_from_slice(rewrite.as_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+
+            let read = read_subtree::<Id, Val, String>(&index, &path, &1);
+            assert!(
+                matches!(read, Err(IndexError::Stale(Staleness::Moved { at })) if at == shifted),
+                "{read:?}"
+            );
+        }
+
         const IDS: [Id; 6] = [1, 2, 3, 4, 5, 6];
 
         #[derive(Debug, Clone, Copy)]
@@ -2433,43 +3025,103 @@ mod tests {
             Label,
         }
 
+        /// A line of a generated stream.
+        #[derive(Debug, Clone)]
+        enum Item {
+            /// A fact this reader decodes.
+            Fact(TreeFact),
+            /// A fact with an attribute this reader does not know: decodes
+            /// as an open fact with [`Attr::Unknown`].
+            Unknown(Id),
+            /// A line whose entity peeks but that does not decode.
+            Bad(Id),
+        }
+
+        impl Item {
+            fn entity(&self) -> Id {
+                match self {
+                    Item::Fact(fact) => *fact.entity(),
+                    Item::Unknown(id) | Item::Bad(id) => *id,
+                }
+            }
+
+            fn line(&self) -> String {
+                match self {
+                    Item::Fact(fact) => tree_line(fact),
+                    Item::Unknown(id) => {
+                        format!("[{id},{{\"t\":\"Mood\",\"v\":\"calm\"}},\"{TS}\",\"test\",\"Assert\"]\n")
+                    }
+                    Item::Bad(id) => tree_line(&assert(*id, Val::At(7))).replace(TS, "not-a-time"),
+                }
+            }
+        }
+
         /// Like the refs `split_fold` strategy, but any entity may own any
-        /// other (or itself), so trees nest, conflict and cycle.
-        fn tree_facts() -> impl Strategy<Value = Vec<TreeFact>> {
+        /// other (or itself), so trees nest, conflict and cycle. Some lines
+        /// have an unknown attribute or do not decode.
+        fn tree_items() -> impl Strategy<Value = Vec<Item>> {
             let kind = prop_oneof![
                 4 => Just(Kind::Part),
                 1 => Just(Kind::Link),
                 1 => Just(Kind::At),
                 1 => Just(Kind::Label),
             ];
-            prop::collection::vec(
-                (
-                    kind,
-                    0..IDS.len(),
-                    0..IDS.len(),
-                    0..3u64,
-                    prop::bool::weighted(0.65),
-                ),
-                0..40,
+            let fact = (
+                kind,
+                0..IDS.len(),
+                0..IDS.len(),
+                0..3u64,
+                prop::bool::weighted(0.65),
             )
-            .prop_map(|raw| {
-                raw.into_iter()
-                    .map(|(kind, a, b, n, is_assert)| {
-                        let op = if is_assert {
-                            Operation::Assert
-                        } else {
-                            Operation::Retract
-                        };
-                        let value = match kind {
-                            Kind::Part => Val::Part(IDS[b]),
-                            Kind::Link => Val::Link(IDS[b]),
-                            Kind::At => Val::At(n),
-                            Kind::Label => Val::Label(format!("l{n}")),
-                        };
-                        f(IDS[a], value, op)
-                    })
-                    .collect()
-            })
+                .prop_map(|(kind, a, b, n, is_assert)| {
+                    let op = if is_assert {
+                        Operation::Assert
+                    } else {
+                        Operation::Retract
+                    };
+                    let value = match kind {
+                        Kind::Part => Val::Part(IDS[b]),
+                        Kind::Link => Val::Link(IDS[b]),
+                        Kind::At => Val::At(n),
+                        Kind::Label => Val::Label(format!("l{n}")),
+                    };
+                    Item::Fact(f(IDS[a], value, op))
+                });
+            let item = prop_oneof![
+                8 => fact,
+                1 => (0..IDS.len()).prop_map(|a| Item::Unknown(IDS[a])),
+                1 => (0..IDS.len()).prop_map(|a| Item::Bad(IDS[a])),
+            ];
+            prop::collection::vec(item, 0..40)
+        }
+
+        /// What `read_subtree` of `root` must return for `items`: the
+        /// entities reached, the decodable lines of those entities as open
+        /// facts in log order, and the positions of their lines that do
+        /// not decode.
+        fn expected(items: &[Item], root: Id) -> (Vec<Id>, Vec<OpenTreeFact>, Vec<StreamPosition>) {
+            let facts: Vec<TreeFact> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Fact(fact) => Some(fact.clone()),
+                    _ => None,
+                })
+                .collect();
+            let reached = oracle_reach(&facts, root);
+            let mut open_facts = Vec::new();
+            let mut undecodable = Vec::new();
+            let mut at = 0;
+            for item in items {
+                let line = item.line();
+                if reached.contains(&item.entity()) {
+                    match item {
+                        Item::Bad(_) => undecodable.push(pos(at)),
+                        _ => open_facts.push(serde_json::from_str(&line).unwrap()),
+                    }
+                }
+                at += line.len();
+            }
+            (reached, open_facts, undecodable)
         }
 
         /// The entities reached from `root` by a breadth-first walk over
@@ -2503,15 +3155,33 @@ mod tests {
         proptest! {
             #[test]
             fn subtree_is_the_stream_filtered_to_the_entities_reached(
-                facts in tree_facts(),
+                items in tree_items(),
                 root in 0..IDS.len(),
             ) {
                 let root = IDS[root];
-                let mut sub = read(&facts, root);
-                let reached = oracle_reach(&facts, root);
+                let lines: Vec<String> = items.iter().map(Item::line).collect();
+                let mut sub = read_lines(&lines, root);
+                let (reached, facts, undecodable) = expected(&items, root);
                 prop_assert_eq!(&sub.entities, &reached);
-                prop_assert_eq!(sub.facts.clone(), facts_of(&facts, &reached));
-                prop_assert!(sub.undecodable.is_empty());
+                prop_assert_eq!(&sub.facts, &facts);
+                prop_assert_eq!(&sub.undecodable, &undecodable);
+
+                // The walk's index equals one folded from the facts in log
+                // order.
+                let mut log = RefIndex::<Id, Val>::new();
+                for fact in &facts {
+                    log.observe_open(fact);
+                }
+                for id in IDS {
+                    prop_assert_eq!(sub.refs.owner(&id), log.owner(&id), "owner of {}", id);
+                    prop_assert_eq!(kids(&sub.refs, id), kids(&log, id), "children of {}", id);
+                    let targets: Vec<Id> = sub.refs.component_targets(&id).copied().collect();
+                    let want: Vec<Id> = log.component_targets(&id).copied().collect();
+                    prop_assert_eq!(targets, want, "targets of {}", id);
+                }
+                let conflicts: Vec<_> = sub.refs.conflicts().collect();
+                let want: Vec<_> = log.conflicts().collect();
+                prop_assert_eq!(conflicts, want);
                 prop_assert!(sub.refs.take_changed_parents().is_empty());
             }
         }

@@ -581,6 +581,7 @@ use stainless_facts::index::EntityIndex;
 
 // Load `data.facts.entities` and update it with what was appended since,
 // or build it if it is missing or unusable; saves it if anything changed.
+// A failed save is reported in `opened` (`Saved::Failed`), not as an error.
 let (index, opened) = EntityIndex::<String>::open_or_build(store.path())?;
 
 let positions = index.positions("item1");      // &[StreamPosition], ascending
@@ -609,7 +610,7 @@ Only the subtree's own entities are read, so a conflicting component edge from a
 
 ### Staleness and rebuild
 
-Before each use the index checks that the stream still extends what it indexed: the stream is not shorter than the indexed part (`Truncated`), the 4 KiB before the indexed end hash (FNV-1a 64) to what they did (`Replaced`), and lines previously skipped still do not decode as `E` (`EntityTypeChanged`). `update` rebuilds a stale index and reports why in `Update::Rebuilt`; `read` returns `IndexError::Stale` instead. The check is cheap, not exhaustive: a same-length change outside that window is not detected, so delete the sidecar after editing old lines by hand. See [ADR-003](docs/adr/003-entity-index-sidecar.md).
+Before each use the index checks that the stream still extends what it indexed: the stream is not shorter than the indexed part (`Truncated`), the 4 KiB before the indexed end hash (FNV-1a 64) to what they did (`Replaced`), and lines previously skipped still do not decode as `E` (`EntityTypeChanged`). `update` rebuilds a stale index and reports why in `Update::Rebuilt`; `read` returns `IndexError::Stale` instead. The check is cheap, not exhaustive: a same-length change outside that window is not detected by `update`. `read` and `read_subtree` also check that each position they read is still a line start and that its line still belongs to its entity (else `Moved`), but a rewrite that keeps the entity goes unnoticed, so delete the sidecar after editing old lines by hand. See [ADR-003](docs/adr/003-entity-index-sidecar.md).
 
 ### In a long-running process or a CLI
 

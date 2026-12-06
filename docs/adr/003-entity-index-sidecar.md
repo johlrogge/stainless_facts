@@ -12,16 +12,17 @@ Accepted, 2026-12-06
    ```
    `end` is the position just past the last complete line indexed. `indexed` counts indexed lines. `skipped` lists lines whose entity did not decode as `E` or that are not well-formed five-element lines; blank lines are neither. Entries are in first-appearance order with ascending positions.
 
-3. **The index is derived and always rebuildable.** The stream is the only source of truth, so deleting the sidecar is safe. Anything unusable (missing, torn, wrong format, wrong version, different `entity_type`, duplicate entity, contradictory fields) is not loaded, and `open_or_build` builds from the stream instead and reports why (`Opened::Built(Unusable)`).
+3. **The index is derived and always rebuildable.** The stream is the only source of truth, so deleting the sidecar is safe. Anything unusable (missing, torn, wrong format, wrong version, different `entity_type`, duplicate entity, contradictory fields) is not loaded, and `open_or_build` builds from the stream instead and reports why (`Opened::Built { reason, .. }`, with `reason: Unusable`).
 
 4. **Staleness is checked cheaply and handled by rebuilding.** Before using the stream the index checks that it still covers a prefix of it:
    - **Truncated**: the stream is shorter than `end`.
    - **Replaced**: FNV-1a 64 over the window `[end - 4096, end)` differs from the stored hash. FNV-1a is hand-written (a dozen lines), so there is no crypto or hashing dependency. The window is fixed rather than "the last line" because a line can be arbitrarily long.
    - **Entity type changed**: after a load, the `skipped` lines are re-peeked once; if any now decodes as `E`, the index is wrong.
 
-   `update` rebuilds on any of these and returns `Update::Rebuilt { reason, .. }`; `read` returns `IndexError::Stale(reason)` instead, since it does not mutate.
+   `update` rebuilds on any of these and returns `Update::Rebuilt { reason, .. }`; `read` returns `IndexError::Stale(reason)` instead, since it does not mutate. If the stream changes between the check and the scan so that `end` is no longer a line start, `update` rebuilds once (`Truncated` or `Replaced`).
+   - **Moved**: `read` and `read_subtree` check that each indexed position is still a line start and that the line there still belongs to the entity it is listed under (decoded, or peeked if it does not decode). Either failure fails the whole read with `Stale(Moved { at })`, never a per-item `InvalidPosition`; `read_facts_at`, which takes arbitrary caller positions, keeps reporting those per item. This narrows the known limit below: a line rewritten in place for another entity is reported, not returned as this entity's.
 
-5. **`update` is in memory; `save` is atomic.** `update` scans only from `end` to the length snapshot taken when it opened the stream, so a line still being appended is left for the next update. `save` writes `<sidecar>.tmp.<pid>`, `sync_all`s, then renames over the sidecar. There are no locks and no directory fsync: a crash leaves the old sidecar or the new one, plus at worst a stray temp file. `open_or_build` saves only if something changed, and saves nothing for a missing stream (a missing stream is an empty stream). A save error propagates.
+5. **`update` is in memory; `save` is atomic.** `update` scans only from `end` to the length snapshot taken when it opened the stream, so a line still being appended is left for the next update. `save` writes `<sidecar>.tmp.<pid>.<seq>` (a per-process sequence number, so concurrent saves never share a temp file), `sync_all`s, then renames over the sidecar. There are no locks and no directory fsync: a crash leaves the old sidecar or the new one, plus at worst a stray temp file, and the last rename wins. `open_or_build` saves only if something changed, and saves nothing for a missing stream (a missing stream is an empty stream). A save error does not fail `open_or_build`: the current index is returned with `Saved::Failed`, and the old sidecar is kept.
 
 6. **Consistency is checked on load, not trusted.** `load` rejects a sidecar with the wrong `format` (`NotAnIndex`), `version` (`UnsupportedVersion`) or `entity_type` (`EntityTypeMismatch`), or with duplicate entities (`DuplicateEntity`). It also rejects one whose fields disagree with each other (`Inconsistent`):
    - a positions list that is empty or not strictly ascending;
@@ -63,7 +64,7 @@ The stream's reader contract fits it. Readers take no locks and see only complet
 - Works with concurrent writers: appends only extend the stream, and `update` stops at its length snapshot.
 
 **Negative**
-- **Known limit:** a change that keeps the stream at least as long and leaves the 4 KiB window before `end` byte-identical is not detected. The streams are append-only, so this means out-of-band editing of old lines; the limit is pinned by a test. Delete the sidecar after such an edit.
+- **Known limit:** a change that keeps the stream at least as long and leaves the 4 KiB window before `end` byte-identical is not detected by `update`; reads detect it only when a line read now belongs to another entity. The streams are append-only, so this means out-of-band editing of old lines; the limit is pinned by a test. Delete the sidecar after such an edit.
 - A scan is O(bytes), not O(lines): the parts of a line after the entity are skipped without being decoded but are still tokenized.
 - The sidecar is about 11% of the stream in size.
 - A rebuild is a full scan, so a replaced stream costs one.
