@@ -2,6 +2,9 @@
 //
 // Sync I/O with io feature, async I/O with tokio feature
 
+// Used by the entity index; with `io` alone it is only exercised by tests.
+#[cfg_attr(not(feature = "index"), allow(dead_code))]
+pub(crate) mod atomic;
 mod common;
 
 // Sync I/O - available whenever this module is (io feature)
