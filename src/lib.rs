@@ -18,6 +18,15 @@ pub use codec::peek_entity;
 mod position;
 pub use position::StreamPosition;
 
+// Component refs and sub-entities (ADR-002) - core, no feature needed
+pub mod refs;
+#[doc(hidden)]
+pub use refs::__assert_ref_schema_sample;
+pub use refs::{
+    ordered_children, orphans, replace, touched_parents, Ordered, Owner, RefIndex, RefKind,
+    RefSchema,
+};
+
 // Sync I/O - only with io feature
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]

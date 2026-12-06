@@ -512,6 +512,61 @@ enum MusicValue {
 
 Domain time (`started_at`) lives in the value; the fact's timestamp is record time. Retracting that exact value removes that one play, and a UI can list the live values, each carrying its id. Use a separate entity (`Play(id)` with its own attributes) only when a play has several independently retractable attributes.
 
+## Sub-entities (component refs)
+
+A sub-entity (a cue position in a track, say) is an ordinary entity with an opaque id minted by the writer, such as `Entity::Position(ulid)`. Nothing about its owner is encoded in the id; its data, including an ordering offset, are plain facts on it (`At(offset)`, `Label(..)`).
+
+Ownership is a **component ref on the parent**: the parent carries a cardinality-many attribute, `Part(child)`. As in Datomic, where `:db/isComponent` is declared on the parent's attribute, the flag goes on the parent. The parent's own facts then say what it owns, so reading a parent's children needs no reverse index. A value type declares its refs by implementing `RefSchema`, and `assert_ref_schema!` checks in a unit test that `REF_TAGS` lists every ref attribute.
+
+- **Single owner is enforced by the view, not by writes.** `RefIndex::owner` is `Owner::One(parent)`, `Owner::Orphan` (no live edge) or `Owner::Conflicted(parents)`. A conflicted child is placed under no parent and is listed by `RefIndex::conflicts`; orphans are listed by `orphans`. Neither falls back to "latest wins".
+- **Re-parent with `replace` in one batch:** `Retract(old_parent, Part(c))` then `Assert(new_parent, Part(c))`. Nothing is replaced implicitly on read.
+- **Write the child's facts and its edge in one batch, edge last.** A torn tail then leaves at worst an orphan with data, never an edge to a child with no data.
+- Edge liveness is the ADR-001 rule above. Refs inside `Attr::Unknown` are invisible to the reader.
+
+Reading is two-phase. Fold as usual while teeing the facts into a `RefIndex`, then ask the index which parents to re-project (`touched_parents`) and read their children in order (`ordered_children`; ties break by entity id, unplaced children are listed separately):
+
+```rust
+use stainless_facts::{
+    aggregate_facts_into_with, assert_ref_schema, ordered_children, touched_parents,
+    RefIndex, RefKind, RefSchema,
+};
+
+// `Value` is adjacently tagged; Part(Entity) is the component ref.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum RefAttr { Part }
+
+impl RefSchema<Entity> for Value {
+    type Attr = RefAttr;
+    const REF_TAGS: &'static [&'static str] = &["Part"];
+    fn ref_target(&self) -> Option<(RefAttr, &Entity)> {
+        match self {
+            Value::Part(child) => Some((RefAttr::Part, child)),
+            _ => None,
+        }
+    }
+    fn kind(_: RefAttr) -> RefKind { RefKind::Component }
+}
+assert_ref_schema!(Value::Part(Entity::Position(1)), Value::At(0));
+
+// Phase 1: fold as usual, teeing the facts into the index.
+let mut refs = RefIndex::new();
+let mut nodes: HashMap<Entity, Node> = HashMap::new();
+let touched = aggregate_facts_into_with(
+    &mut nodes,
+    facts.into_iter().inspect(|f| refs.observe(f)),
+    |_| Node::default(),
+);
+
+// Phase 2: lift touched children to their parents, re-project only those.
+for parent in touched_parents(&touched, &mut refs) {
+    let ordered = ordered_children(&refs, &parent, &nodes, |_, node| node.at);
+    // ordered.placed: Vec<(&Entity, &Node)>, sorted by (At, id)
+    // ordered.unplaced: children with no aggregate or no key
+}
+```
+
+The full runnable version is the `stainless_facts::refs` module doc. Reading a parent's children cold, without scanning the stream, comes with the entity index (#17); general reverse references ("what points at X") come with #22. See [ADR-002](docs/adr/002-sub-entities-component-refs.md) for the decision and the rejected child-side alternative.
+
 ## Design Principles
 
 - **Immutable Facts**: Never modify history, only append

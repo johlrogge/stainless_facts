@@ -41,8 +41,8 @@ Accepted, 2026-12-06
 
 5. **Phase-2 helpers are pure projections in core (wasm-clean).** Callers tee facts into them via `.inspect`.
    ```rust
-   pub struct RefIndex<E, V> { /* live edges by parent and child + changed-parents buffer */ }
-   impl<E: Eq + Hash + Ord + Clone, V: RefSchema<E> + Eq + Hash + Clone> RefIndex<E, V> {
+   pub struct RefIndex<E, V: RefSchema<E>> { /* live edges keyed by (source, attr, target) + changed-parents buffer */ }
+   impl<E: Eq + Hash + Ord + Clone, V: RefSchema<E> + Eq + Clone> RefIndex<E, V> {
        pub fn observe<S>(&mut self, fact: &Fact<E, V, S>);
        pub fn observe_open<S>(&mut self, fact: &OpenFact<E, V, S>);   // Unknown ignored
        pub fn children(&self, parent: &E) -> impl Iterator<Item = &E>; // component edges only
@@ -58,6 +58,7 @@ Accepted, 2026-12-06
    pub fn orphans<'a, E, V, C>(refs: &RefIndex<E, V>, children: &'a HashMap<E, C>,
        expects_owner: impl Fn(&E) -> bool) -> Vec<&'a E>;
    ```
+   - `V` needs only `Eq`, not `Hash`, so a value enum with float fields (BPM, gain) can be used. Live edges are keyed by `(source, Attr, target)`, with the distinct live values per key compared by `==`. That keeps ADR-001 identity (the whole `V`) without hashing `V`. (Amended 2026-12-06 during implementation review; the original sketch required `V: Hash`.)
    - Children are ordered by a user key, with ties broken by `E: Ord` (ULIDs are time-ordered).
    - A re-parent touches both the old and the new owner. A retired child still lifts to its owner.
    - Proptest (3 parents, 4 children, random Part/At/domain facts), for every split point k: (1) `RefIndex`, `owner`, `conflicts`, `orphans` and `ordered_children` are equal for split and whole folds; (2) touched over-approximates, so an untouched parent's projection is unchanged; (3) a deterministic re-parent test.

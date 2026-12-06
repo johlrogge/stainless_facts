@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Sub-entities owned through component refs: the `refs` module with `RefKind`, `RefSchema`, `assert_ref_schema!`, `Owner`, `RefIndex`, `touched_parents`, `Ordered`/`ordered_children`, `orphans` and `replace`. Ownership is a `Part(child)` component ref on the parent, single owner is enforced by the view (`Owner::One`/`Orphan`/`Conflicted`), and a fold teed into a `RefIndex` yields the parents to re-project (#21, ADR-002)
+
+### Documented
+- ADR-002, sub-entities owned through component refs (`docs/adr/002-sub-entities-component-refs.md`; README "Sub-entities (component refs)")
+
 ## [0.3.1] - 2026-11-10
 
 ### Documented
