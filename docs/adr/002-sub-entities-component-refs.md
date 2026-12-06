@@ -32,7 +32,7 @@ Accepted, 2026-12-06
    - A LatestWins owner is rejected: a silent snap-back would move offsets across streams.
    - `At` stays a normal LatestWins view. Moving a cue is Retract plus Assert.
 
-4. **Read-by-parent needs no reverse index.** It is `positions(parent)` (#17), a fold of the live `Part` edges, then `positions(child)` for each. #17 stays V-blind. A general VAET sidecar (a section of the #17 sidecar, behind the `index` feature) comes later, in its own issue:
+4. **Read-by-parent needs no reverse index.** It is `positions(parent)` (#17), a fold of the live `Part` edges, then `positions(child)` for each. #17 stays V-blind. A general VAET sidecar (behind the `index` feature) comes later, in its own issue. (Amended 2026-12-06: it lives in its own file, e.g. `<stream>.vaet`, not as a section of the `.entities` sidecar. That sidecar is rewritten whole by whoever updates it, so an updater unaware of VAET would drop the section, and VAET is invalidated by a different fingerprint, the schema. See ADR-003.)
    - Contents: `target -> attr -> { source -> (live V, last_assert pos) }`, with liveness per ADR-001.
    - A `peek_entity_and_tag` prefilter on `REF_TAGS`.
    - Unknown refs are invisible, and this is documented.
@@ -126,7 +126,7 @@ So: opaque ids, a ref attribute on the parent, schema-declared ref-ness, and rev
 - #17: V-blind entity index, giving cold read-by-parent.
 - #20: prune, with the component cascade in Decision 6.
 - #14: merge, with the opt-in child mapping.
-- #22: VAET sidecar (a section of the #17 sidecar, `index` feature) plus `peek_entity_and_tag`.
+- #22: VAET sidecar (its own file, e.g. `<stream>.vaet`, `index` feature; amended 2026-12-06) plus `peek_entity_and_tag`.
 - `retract_entity`: on demand, after #13 and VAET or a full `RefIndex`.
 
 ## References
