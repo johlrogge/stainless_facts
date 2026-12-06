@@ -45,6 +45,13 @@
 //! [`std::any::type_name`]), or whose fields contradict each other, is not
 //! loaded.
 //!
+//! # Subtrees
+//!
+//! [`read_subtree`] reads an entity and everything it owns through
+//! component refs (ADR-002), transitively, without folding the whole
+//! stream. Conflicts with owners outside the subtree are not visible; see
+//! its documentation.
+//!
 //! # Async
 //!
 //! The index does blocking file I/O. From async code, call it inside
@@ -52,7 +59,7 @@
 
 use crate::codec::peek_entity_bytes;
 use crate::io::{lines_at, LineCursor, ReadError};
-use crate::{Fact, StreamPosition};
+use crate::{Fact, OpenFact, RefIndex, RefSchema, StreamPosition};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -619,7 +626,7 @@ where
     /// [`update`](Self::update) first to include them. A line that does
     /// not decode as `Fact<E, V, S>` is an inner
     /// [`ReadError::Deserialization`]; read with
-    /// [`OpenFact`](crate::OpenFact)'s value type `Attr<V>` to tolerate
+    /// [`OpenFact`]'s value type `Attr<V>` to tolerate
     /// attributes this reader does not know.
     ///
     /// # Errors
@@ -763,6 +770,132 @@ where
             }
         }
     }
+}
+
+/// An entity and everything it owns, transitively, as read by
+/// [`read_subtree`].
+#[derive(Debug, Clone)]
+pub struct Subtree<E, V: RefSchema<E>, S> {
+    /// The facts of every entity in [`entities`](Self::entities), in log
+    /// order.
+    pub facts: Vec<OpenFact<E, V, S>>,
+    /// The component refs of [`facts`](Self::facts), with
+    /// [`RefIndex::take_changed_parents`] already drained.
+    pub refs: RefIndex<E, V>,
+    /// The root first, then the entities reached from it, in breadth-first
+    /// order (each entity's targets in ascending `E` order).
+    pub entities: Vec<E>,
+    /// The positions of lines of these entities that the index lists but
+    /// that do not decode as `OpenFact<E, V, S>`, ascending.
+    pub undecodable: Vec<StreamPosition>,
+}
+
+/// Read `root` and every entity it owns through component refs
+/// (ADR-002), transitively, from `stream` through `index`.
+///
+/// The stream is opened once and checked to still match the index (see
+/// [Staleness](self#staleness)); facts after [`EntityIndex::end`] are not
+/// read. Starting at `root`, each entity's facts are read at its indexed
+/// positions and decoded as [`OpenFact`], so attributes this reader does
+/// not know do not fail the read. The walk then continues to the targets
+/// of the entity's live [`RefKind::Component`](crate::RefKind::Component)
+/// edges that it has not visited yet, so cycles terminate. Plain refs are
+/// not followed.
+///
+/// Every live component edge is followed, also to a child that is
+/// [`Owner::Conflicted`](crate::Owner::Conflicted). Its facts are then in
+/// the result and [`Subtree::refs`] reports the conflict, rather than the
+/// child silently missing.
+///
+/// A root with no facts gives an empty subtree whose
+/// [`entities`](Subtree::entities) is just `[root]`: `entities` always
+/// starts with the root.
+///
+/// Project the result like a full fold:
+///
+/// ```text
+/// let sub = read_subtree::<E, V, S>(&index, store.path(), &root)?;
+/// let mut nodes = HashMap::new();
+/// aggregate_open_facts_into_with(&mut nodes, sub.facts, init);
+/// let view = ordered_children(&sub.refs, &root, &nodes, key);
+/// ```
+///
+/// # Blind spot
+///
+/// Only the subtree's own entities are read. A component edge from a
+/// parent *outside* the subtree to a child inside it is never seen, so
+/// such a conflict is invisible: the child looks owned by its parent in
+/// the subtree. Seeing it needs a fold of the whole stream (or a reverse
+/// index, issue #22).
+///
+/// # Errors
+///
+/// [`IndexError::Stale`] if the stream no longer matches the index, and
+/// [`IndexError::Io`] if it cannot be read.
+pub fn read_subtree<E, V, S>(
+    index: &EntityIndex<E>,
+    stream: impl AsRef<Path>,
+    root: &E,
+) -> Result<Subtree<E, V, S>, IndexError>
+where
+    E: Serialize + DeserializeOwned + Eq + Hash + Ord + Clone,
+    V: RefSchema<E> + DeserializeOwned + Eq + Clone,
+    S: DeserializeOwned,
+{
+    let (file, len) = open_stream(stream.as_ref())?;
+    if let Some(reason) = index.staleness(file.as_ref(), len)? {
+        return Err(IndexError::Stale(reason));
+    }
+
+    let mut entities = vec![root.clone()];
+    let mut undecodable = Vec::new();
+    let mut read: Vec<(StreamPosition, OpenFact<E, V, S>)> = Vec::new();
+    // Not stale, so a missing stream means an empty index: nothing to read.
+    if let Some(file) = file {
+        let mut reader = BufReader::new(file);
+        let mut visited: HashSet<E> = HashSet::from([root.clone()]);
+        // Edge liveness depends only on the parent's own facts, so
+        // observing each entity's facts as a block is enough here.
+        let mut walk = RefIndex::<E, V>::new();
+        let mut next = 0;
+        while let Some(entity) = entities.get(next).cloned() {
+            next += 1;
+            let positions = index.positions(&entity);
+            let decoded = lines_at(&mut reader, positions, |line| {
+                Fact::decode_bytes(line).map_err(ReadError::Deserialization)
+            })?;
+            for (&at, fact) in positions.iter().zip(decoded) {
+                match fact {
+                    Ok(fact) => {
+                        walk.observe_open(&fact);
+                        read.push((at, fact));
+                    }
+                    Err(_) => undecodable.push(at),
+                }
+            }
+            for target in walk.component_targets(&entity) {
+                if visited.insert(target.clone()) {
+                    entities.push(target.clone());
+                }
+            }
+        }
+    }
+
+    // Positions are unique, so this is the log order.
+    read.sort_unstable_by_key(|(at, _)| *at);
+    undecodable.sort_unstable();
+    let facts: Vec<_> = read.into_iter().map(|(_, fact)| fact).collect();
+    let mut refs = RefIndex::new();
+    for fact in &facts {
+        refs.observe_open(fact);
+    }
+    let _ = refs.take_changed_parents();
+    Ok(Subtree {
+        facts,
+        refs,
+        entities,
+        undecodable,
+    })
 }
 
 #[cfg(test)]
@@ -1995,6 +2128,392 @@ mod tests {
             prop_assert!(matches!(opened, Opened::Built(Unusable::Unreadable(_))), "k = {}: {:?}", k, opened);
             prop_assert_eq!(&index, &built);
             prop_assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_bytes);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // read_subtree
+    // ------------------------------------------------------------------
+
+    mod subtree {
+        use super::*;
+        use crate::{OpenFact, Owner, RefIndex, RefKind, RefSchema};
+        use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+
+        type Id = u64;
+
+        /// `Part` is a component ref on the parent, `Link` a plain ref.
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(tag = "t", content = "v")]
+        enum Val {
+            Part(Id),
+            Link(Id),
+            At(u64),
+            Label(String),
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        enum RefAttr {
+            Part,
+            Link,
+        }
+
+        impl RefSchema<Id> for Val {
+            type Attr = RefAttr;
+            const REF_TAGS: &'static [&'static str] = &["Part", "Link"];
+
+            fn ref_target(&self) -> Option<(RefAttr, &Id)> {
+                match self {
+                    Val::Part(id) => Some((RefAttr::Part, id)),
+                    Val::Link(id) => Some((RefAttr::Link, id)),
+                    _ => None,
+                }
+            }
+
+            fn kind(attr: RefAttr) -> RefKind {
+                match attr {
+                    RefAttr::Part => RefKind::Component,
+                    RefAttr::Link => RefKind::Ref,
+                }
+            }
+        }
+
+        type TreeFact = Fact<Id, Val, String>;
+        type OpenTreeFact = OpenFact<Id, Val, String>;
+        type Tree = Subtree<Id, Val, String>;
+
+        fn f(entity: Id, value: Val, op: Operation) -> TreeFact {
+            Fact::new(entity, value, TS.parse().unwrap(), "test".to_owned(), op)
+        }
+
+        fn assert(entity: Id, value: Val) -> TreeFact {
+            f(entity, value, Operation::Assert)
+        }
+
+        fn retract(entity: Id, value: Val) -> TreeFact {
+            f(entity, value, Operation::Retract)
+        }
+
+        fn tree_line(fact: &TreeFact) -> String {
+            format!("{}\n", fact.to_line().unwrap())
+        }
+
+        fn open(fact: &TreeFact) -> OpenTreeFact {
+            serde_json::from_str(&fact.to_line().unwrap()).unwrap()
+        }
+
+        /// Write `lines` to a new stream and read the subtree of `root`.
+        fn read_lines(lines: &[String], root: Id) -> Tree {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("facts.stream");
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            write_lines(&path, &refs);
+            let index = EntityIndex::<Id>::build(&path).unwrap();
+            read_subtree(&index, &path, &root).unwrap()
+        }
+
+        fn read(facts: &[TreeFact], root: Id) -> Tree {
+            let lines: Vec<String> = facts.iter().map(tree_line).collect();
+            read_lines(&lines, root)
+        }
+
+        /// The facts of `facts` whose entity is in `entities`, as open
+        /// facts, in log order.
+        fn facts_of(facts: &[TreeFact], entities: &[Id]) -> Vec<OpenTreeFact> {
+            facts
+                .iter()
+                .filter(|fact| entities.contains(fact.entity()))
+                .map(open)
+                .collect()
+        }
+
+        fn kids(refs: &RefIndex<Id, Val>, parent: Id) -> Vec<Id> {
+            refs.children(&parent).copied().collect()
+        }
+
+        #[test]
+        fn reads_children_and_a_nested_grandchild_in_log_order() {
+            let facts = vec![
+                assert(1, Val::Label("root".into())),
+                assert(10, Val::At(2)),
+                assert(1, Val::Part(10)),
+                assert(2, Val::Label("other root".into())),
+                assert(100, Val::At(1)),
+                assert(10, Val::Part(100)),
+                assert(11, Val::At(1)),
+                assert(1, Val::Part(11)),
+                assert(20, Val::At(9)),
+                assert(2, Val::Part(20)),
+                // A plain ref is not followed.
+                assert(1, Val::Link(2)),
+            ];
+            let mut sub = read(&facts, 1);
+
+            assert_eq!(sub.entities, vec![1, 10, 11, 100]);
+            assert_eq!(sub.facts, facts_of(&facts, &sub.entities));
+            assert!(sub.undecodable.is_empty());
+            assert_eq!(kids(&sub.refs, 1), vec![10, 11]);
+            assert_eq!(kids(&sub.refs, 10), vec![100]);
+            assert!(sub.refs.take_changed_parents().is_empty());
+        }
+
+        #[test]
+        fn usage_with_aggregate_and_ordered_children() {
+            #[derive(Default)]
+            struct Node {
+                at: Option<u64>,
+            }
+            impl crate::FactAggregator<Id, Val, String> for Node {
+                fn assert(&mut self, value: &Val, _: &String) {
+                    if let Val::At(at) = value {
+                        self.at = Some(*at);
+                    }
+                }
+                fn retract(&mut self, _: &Val, _: &String) {}
+            }
+
+            let facts = vec![
+                assert(10, Val::At(2)),
+                assert(1, Val::Part(10)),
+                assert(11, Val::At(1)),
+                assert(1, Val::Part(11)),
+            ];
+            let sub = read(&facts, 1);
+            let mut nodes: HashMap<Id, Node> = HashMap::new();
+            crate::aggregate_open_facts_into_with(&mut nodes, sub.facts, |_| Node::default());
+            let ordered = crate::ordered_children(&sub.refs, &1, &nodes, |_, n| n.at);
+            let order: Vec<Id> = ordered.placed.iter().map(|(e, _)| **e).collect();
+            assert_eq!(order, vec![11, 10]);
+        }
+
+        #[test]
+        fn a_retracted_part_edge_excludes_the_child() {
+            let facts = vec![
+                assert(10, Val::At(1)),
+                assert(1, Val::Part(10)),
+                assert(11, Val::At(2)),
+                assert(1, Val::Part(11)),
+                retract(1, Val::Part(11)),
+            ];
+            let sub = read(&facts, 1);
+            assert_eq!(sub.entities, vec![1, 10]);
+            assert_eq!(sub.facts, facts_of(&facts, &[1, 10]));
+            assert_eq!(kids(&sub.refs, 1), vec![10]);
+        }
+
+        #[test]
+        fn a_cycle_terminates() {
+            let facts = vec![
+                assert(1, Val::Part(2)),
+                assert(2, Val::Part(3)),
+                assert(3, Val::Part(1)),
+                assert(2, Val::Part(2)),
+            ];
+            let sub = read(&facts, 1);
+            assert_eq!(sub.entities, vec![1, 2, 3]);
+            assert_eq!(sub.facts, facts_of(&facts, &[1, 2, 3]));
+        }
+
+        #[test]
+        fn a_child_conflicted_inside_the_subtree_is_included_and_reported() {
+            let facts = vec![
+                assert(100, Val::At(1)),
+                assert(1, Val::Part(10)),
+                assert(1, Val::Part(11)),
+                assert(10, Val::Part(100)),
+                assert(11, Val::Part(100)),
+            ];
+            let sub = read(&facts, 1);
+            assert_eq!(sub.entities, vec![1, 10, 11, 100]);
+            assert_eq!(sub.facts, facts_of(&facts, &sub.entities));
+            assert_eq!(sub.refs.owner(&100), Owner::Conflicted(vec![&10, &11]));
+            assert!(kids(&sub.refs, 10).is_empty());
+        }
+
+        /// Known limit: a parent outside the subtree is never read, so its
+        /// edge to a child inside is invisible and the conflict is missed.
+        #[test]
+        fn a_conflict_with_a_parent_outside_the_subtree_is_invisible() {
+            let facts = vec![
+                assert(10, Val::At(1)),
+                assert(1, Val::Part(10)),
+                assert(2, Val::Part(10)),
+            ];
+            let sub = read(&facts, 1);
+            assert_eq!(sub.entities, vec![1, 10]);
+            assert_eq!(sub.refs.owner(&10), Owner::One(&1));
+            assert_eq!(sub.refs.conflicts().count(), 0);
+
+            // A full fold sees it.
+            let mut full = RefIndex::new();
+            facts.iter().for_each(|fact| full.observe(fact));
+            assert_eq!(full.owner(&10), Owner::Conflicted(vec![&1, &2]));
+        }
+
+        #[test]
+        fn unknown_attributes_in_children_do_not_fail_the_read() {
+            let lines = vec![
+                tree_line(&assert(1, Val::Part(10))),
+                format!("[10,{{\"t\":\"Mood\",\"v\":\"calm\"}},\"{TS}\",\"test\",\"Assert\"]\n"),
+                tree_line(&assert(10, Val::At(1))),
+            ];
+            let sub = read_lines(&lines, 1);
+            assert_eq!(sub.entities, vec![1, 10]);
+            assert_eq!(sub.facts.len(), 3);
+            assert!(matches!(sub.facts[1].value(), Attr::Unknown(_)));
+            assert!(sub.undecodable.is_empty());
+        }
+
+        #[test]
+        fn a_line_that_peeks_but_does_not_decode_is_recorded() {
+            let bad = tree_line(&assert(10, Val::At(7))).replace(TS, "not-a-time");
+            let lines = vec![
+                tree_line(&assert(1, Val::Part(10))),
+                bad.clone(),
+                tree_line(&assert(10, Val::At(1))),
+            ];
+            let sub = read_lines(&lines, 1);
+            assert_eq!(sub.entities, vec![1, 10]);
+            assert_eq!(sub.facts.len(), 2);
+            assert_eq!(sub.undecodable, vec![pos(lines[0].len())]);
+        }
+
+        #[test]
+        fn a_root_with_no_facts_is_an_empty_subtree_listing_the_root() {
+            let sub = read(&[assert(2, Val::Part(20))], 1);
+            assert_eq!(sub.entities, vec![1]);
+            assert!(sub.facts.is_empty());
+            assert!(sub.undecodable.is_empty());
+            assert_eq!(sub.refs.conflicts().count(), 0);
+        }
+
+        #[test]
+        fn a_missing_stream_with_an_empty_index_is_an_empty_subtree() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("missing.stream");
+            let index = EntityIndex::<Id>::build(&path).unwrap();
+            let sub: Tree = read_subtree(&index, &path, &1).unwrap();
+            assert_eq!(sub.entities, vec![1]);
+            assert!(sub.facts.is_empty());
+        }
+
+        #[test]
+        fn a_stale_stream_is_an_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("facts.stream");
+            let first = tree_line(&assert(1, Val::Part(10)));
+            write_lines(&path, &[&first]);
+            let index = EntityIndex::<Id>::build(&path).unwrap();
+
+            write_lines(&path, &[&tree_line(&assert(2, Val::Part(20)))]);
+            let replaced = read_subtree::<Id, Val, String>(&index, &path, &1);
+            assert!(
+                matches!(replaced, Err(IndexError::Stale(Staleness::Replaced { .. }))),
+                "{replaced:?}"
+            );
+
+            std::fs::write(&path, b"").unwrap();
+            let truncated = read_subtree::<Id, Val, String>(&index, &path, &1);
+            assert!(
+                matches!(
+                    truncated,
+                    Err(IndexError::Stale(Staleness::Truncated { .. }))
+                ),
+                "{truncated:?}"
+            );
+        }
+
+        const IDS: [Id; 6] = [1, 2, 3, 4, 5, 6];
+
+        #[derive(Debug, Clone, Copy)]
+        enum Kind {
+            Part,
+            Link,
+            At,
+            Label,
+        }
+
+        /// Like the refs `split_fold` strategy, but any entity may own any
+        /// other (or itself), so trees nest, conflict and cycle.
+        fn tree_facts() -> impl Strategy<Value = Vec<TreeFact>> {
+            let kind = prop_oneof![
+                4 => Just(Kind::Part),
+                1 => Just(Kind::Link),
+                1 => Just(Kind::At),
+                1 => Just(Kind::Label),
+            ];
+            prop::collection::vec(
+                (
+                    kind,
+                    0..IDS.len(),
+                    0..IDS.len(),
+                    0..3u64,
+                    prop::bool::weighted(0.65),
+                ),
+                0..40,
+            )
+            .prop_map(|raw| {
+                raw.into_iter()
+                    .map(|(kind, a, b, n, is_assert)| {
+                        let op = if is_assert {
+                            Operation::Assert
+                        } else {
+                            Operation::Retract
+                        };
+                        let value = match kind {
+                            Kind::Part => Val::Part(IDS[b]),
+                            Kind::Link => Val::Link(IDS[b]),
+                            Kind::At => Val::At(n),
+                            Kind::Label => Val::Label(format!("l{n}")),
+                        };
+                        f(IDS[a], value, op)
+                    })
+                    .collect()
+            })
+        }
+
+        /// The entities reached from `root` by a breadth-first walk over
+        /// the live `Part` edges of the whole stream (conflicted or not),
+        /// targets in ascending order.
+        fn oracle_reach(facts: &[TreeFact], root: Id) -> Vec<Id> {
+            let mut last: HashMap<(Id, Val), Operation> = HashMap::new();
+            for fact in facts {
+                last.insert((*fact.entity(), fact.value().clone()), fact.operation());
+            }
+            let mut edges: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+            for ((parent, value), op) in last {
+                if let (Val::Part(child), Operation::Assert) = (value, op) {
+                    edges.entry(parent).or_default().insert(child);
+                }
+            }
+            let mut order = vec![root];
+            let mut seen = HashSet::from([root]);
+            let mut queue = VecDeque::from([root]);
+            while let Some(entity) = queue.pop_front() {
+                for &child in edges.get(&entity).into_iter().flatten() {
+                    if seen.insert(child) {
+                        order.push(child);
+                        queue.push_back(child);
+                    }
+                }
+            }
+            order
+        }
+
+        proptest! {
+            #[test]
+            fn subtree_is_the_stream_filtered_to_the_entities_reached(
+                facts in tree_facts(),
+                root in 0..IDS.len(),
+            ) {
+                let root = IDS[root];
+                let mut sub = read(&facts, root);
+                let reached = oracle_reach(&facts, root);
+                prop_assert_eq!(&sub.entities, &reached);
+                prop_assert_eq!(sub.facts.clone(), facts_of(&facts, &reached));
+                prop_assert!(sub.undecodable.is_empty());
+                prop_assert!(sub.refs.take_changed_parents().is_empty());
+            }
         }
     }
 }
