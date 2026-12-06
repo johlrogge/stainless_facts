@@ -18,6 +18,15 @@ pub use codec::peek_entity;
 mod position;
 pub use position::StreamPosition;
 
+// Component refs and sub-entities (ADR-002) - core, no feature needed
+pub mod refs;
+#[doc(hidden)]
+pub use refs::__assert_ref_schema_sample;
+pub use refs::{
+    ordered_children, orphans, replace, touched_parents, Ordered, Owner, RefIndex, RefKind,
+    RefSchema,
+};
+
 // Sync I/O - only with io feature
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
@@ -28,10 +37,22 @@ pub mod store;
 
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
-pub use io::{read_lines_at, FactStreamReader, FactStreamWriter, ReadError, WriteError};
+pub use io::{
+    read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter, ReadError, WriteError,
+};
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
 pub use store::{FactIterator, FactStore, StoreError};
+
+// Entity index - only with index feature (implies io)
+#[cfg(feature = "index")]
+#[cfg_attr(docsrs, doc(cfg(feature = "index")))]
+pub mod index;
+#[cfg(feature = "index")]
+#[cfg_attr(docsrs, doc(cfg(feature = "index")))]
+pub use index::{
+    read_subtree, EntityIndex, IndexError, Opened, Saved, Staleness, Subtree, Unusable, Update,
+};
 
 // Async I/O - only with tokio feature. `AsyncFactStore` reports errors as
 // the same `StoreError` as `FactStore`.

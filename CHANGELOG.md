@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+### Added
+- Sub-entities owned through component refs: the `refs` module with `RefKind`, `RefSchema`, `assert_ref_schema!`, `Owner`, `RefIndex`, `touched_parents`, `Ordered`/`ordered_children`, `orphans` and `replace`. Ownership is a `Part(child)` component ref on the parent, single owner is enforced by the view (`Owner::One`/`Orphan`/`Conflicted`), and a fold teed into a `RefIndex` yields the parents to re-project (#21, ADR-002)
+- `read_facts_at(path, positions)` (`io` feature): reads the facts at the given `StreamPosition`s, in the order given, with a per-position `InvalidPosition` for a mid-line, blank, past-the-end or unterminated position (#17)
+- `EntityIndex<E>` (new `index` feature, implies `io`): maps each entity to the positions of its lines. `build`, `update` (incremental, in memory), `positions`, `entities`, `read`, and `open_or_build`, which loads and updates the `<stream>.entities` sidecar or rebuilds it. `save` is atomic (temp file, fsync, rename). A truncated, replaced or entity-type-changed stream is detected and rebuilt with a reported reason (`Update`, `Staleness`, `Opened`, `Unusable`, `IndexError`); reads also report a line that now belongs to another entity (`Staleness::Moved`). `open_or_build` reports whether it saved (`Saved`), and a failed save returns the index with `Saved::Failed` instead of an error (#17, ADR-003)
+- `read_subtree` and `Subtree`: read an entity and everything it owns through component refs, without scanning the stream (#17, ADR-002)
+- `FactStore::path` and `AsyncFactStore::path` (#17)
+
+### Changed
+- `thiserror` is no longer a core dependency; it comes with the `io` feature
+
+### Documented
+- ADR-002, sub-entities owned through component refs (`docs/adr/002-sub-entities-component-refs.md`; README "Sub-entities (component refs)")
+- ADR-003, the entity index is a derived, rebuildable sidecar (`docs/adr/003-entity-index-sidecar.md`; README "Entity index")
+- ADR-002 amendment: the reverse (VAET) index, #22, lives in its own sidecar file rather than a section of the `.entities` sidecar
+
+### Internal
+- CI tests and lints the `index` feature, alone and with `tokio`
+- devenv inputs updated (devenv, devenv-nixpkgs, nixpkgs, rust-overlay, claude-code-nix)
+
 ## [0.3.1] - 2026-11-10
 
 ### Documented

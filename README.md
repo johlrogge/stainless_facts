@@ -23,6 +23,7 @@ Facts are aggregated into useful data structures using the `FactAggregator` trai
 - **Aggregation**: Build domain models from fact streams using `FactAggregator`
 - **Zero-Copy Capable**: Builder pattern for efficient aggregation with `Buildable` trait
 - **I/O Support** (optional, `io` feature): Thread-safe fact storage with `FactStore`
+- **Entity Index** (optional, `index` feature): Read one entity's facts without scanning the stream
 - **Incremental Sync**: Efficiently iterate from any timestamp for distributed systems
 - **Async Support** (optional, `tokio` feature): Tokio-based async readers/writers
 - **Schema Evolution**: Graceful handling of unknown attributes
@@ -31,34 +32,38 @@ Facts are aggregated into useful data structures using the `FactAggregator` trai
 
 ## Optional Features
 
-By default (`default = []`), stainless-facts provides only the core fact types and aggregation logic. The core depends only on `serde`, `serde_json`, `chrono` and `thiserror`, and builds for `wasm32-unknown-unknown`.
+By default (`default = []`), stainless-facts provides only the core fact types and aggregation logic. The core depends only on `serde`, `serde_json` and `chrono`, and builds for `wasm32-unknown-unknown`.
 
 Enable additional features as needed:
 
-- **`io`**: Enables `FactStore`, `FactStreamReader`/`FactStreamWriter` (and their error types) and synchronous file I/O (adds `fs2` and `parking_lot` dependencies)
+- **`io`**: Enables `FactStore`, `FactStreamReader`/`FactStreamWriter` (and their error types) and synchronous file I/O (adds `fs2`, `parking_lot` and `thiserror` dependencies)
+- **`index`**: Enables `EntityIndex` and `read_subtree`, a rebuildable per-entity position index (implies `io`, not `tokio`)
 - **`tokio`**: Enables async I/O with tokio (implies `io`)
 
 ```toml
 # Cargo.toml
 
 # Core only (no file I/O)
-stainless-facts = "0.3"
+stainless-facts = "0.4"
 
 # With synchronous I/O
-stainless-facts = { version = "0.3", features = ["io"] }
+stainless-facts = { version = "0.4", features = ["io"] }
+
+# With the entity index
+stainless-facts = { version = "0.4", features = ["index"] }
 
 # With async I/O
-stainless-facts = { version = "0.3", features = ["tokio"] }
+stainless-facts = { version = "0.4", features = ["tokio"] }
 ```
 
 ## Installation
 
 ```toml
 [dependencies]
-stainless-facts = "0.3"
+stainless-facts = "0.4"
 
 # To use FactStore or the stream reader/writer:
-# stainless-facts = { version = "0.3", features = ["io"] }
+# stainless-facts = { version = "0.4", features = ["io"] }
 ```
 
 ## Serialization Contract
@@ -208,7 +213,7 @@ fn main() {
 
 ## Using FactStore
 
-`FactStore` requires the `io` feature (`stainless-facts = { version = "0.3", features = ["io"] }`), as do the examples in this section and the sync and thread-safety sections below; only the line codec works without it. It provides persistent, thread-safe fact storage with incremental synchronization:
+`FactStore` requires the `io` feature (`stainless-facts = { version = "0.4", features = ["io"] }`), as do the examples in this section and the sync and thread-safety sections below; only the line codec works without it. It provides persistent, thread-safe fact storage with incremental synchronization:
 
 ```rust
 use stainless_facts::{Fact, FactStore, Operation};
@@ -512,6 +517,107 @@ enum MusicValue {
 
 Domain time (`started_at`) lives in the value; the fact's timestamp is record time. Retracting that exact value removes that one play, and a UI can list the live values, each carrying its id. Use a separate entity (`Play(id)` with its own attributes) only when a play has several independently retractable attributes.
 
+## Sub-entities (component refs)
+
+A sub-entity (a cue position in a track, say) is an ordinary entity with an opaque id minted by the writer, such as `Entity::Position(ulid)`. Nothing about its owner is encoded in the id; its data, including an ordering offset, are plain facts on it (`At(offset)`, `Label(..)`).
+
+Ownership is a **component ref on the parent**: the parent carries a cardinality-many attribute, `Part(child)`. As in Datomic, where `:db/isComponent` is declared on the parent's attribute, the flag goes on the parent. The parent's own facts then say what it owns, so reading a parent's children needs no reverse index. A value type declares its refs by implementing `RefSchema`, and `assert_ref_schema!` checks in a unit test that `REF_TAGS` lists every ref attribute.
+
+- **Single owner is enforced by the view, not by writes.** `RefIndex::owner` is `Owner::One(parent)`, `Owner::Orphan` (no live edge) or `Owner::Conflicted(parents)`. A conflicted child is placed under no parent and is listed by `RefIndex::conflicts`; orphans are listed by `orphans`. Neither falls back to "latest wins".
+- **Re-parent with `replace` in one batch:** `Retract(old_parent, Part(c))` then `Assert(new_parent, Part(c))`. Nothing is replaced implicitly on read.
+- **Write the child's facts and its edge in one batch, edge last.** A torn tail then leaves at worst an orphan with data, never an edge to a child with no data.
+- Edge liveness is the ADR-001 rule above. Refs inside `Attr::Unknown` are invisible to the reader.
+
+Reading is two-phase. Fold as usual while teeing the facts into a `RefIndex`, then ask the index which parents to re-project (`touched_parents`) and read their children in order (`ordered_children`; ties break by entity id, unplaced children are listed separately):
+
+```rust
+use stainless_facts::{
+    aggregate_facts_into_with, assert_ref_schema, ordered_children, touched_parents,
+    RefIndex, RefKind, RefSchema,
+};
+
+// `Value` is adjacently tagged; Part(Entity) is the component ref.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum RefAttr { Part }
+
+impl RefSchema<Entity> for Value {
+    type Attr = RefAttr;
+    const REF_TAGS: &'static [&'static str] = &["Part"];
+    fn ref_target(&self) -> Option<(RefAttr, &Entity)> {
+        match self {
+            Value::Part(child) => Some((RefAttr::Part, child)),
+            _ => None,
+        }
+    }
+    fn kind(_: RefAttr) -> RefKind { RefKind::Component }
+}
+assert_ref_schema!(Value::Part(Entity::Position(1)), Value::At(0));
+
+// Phase 1: fold as usual, teeing the facts into the index.
+let mut refs = RefIndex::new();
+let mut nodes: HashMap<Entity, Node> = HashMap::new();
+let touched = aggregate_facts_into_with(
+    &mut nodes,
+    facts.into_iter().inspect(|f| refs.observe(f)),
+    |_| Node::default(),
+);
+
+// Phase 2: lift touched children to their parents, re-project only those.
+for parent in touched_parents(&touched, &mut refs) {
+    let ordered = ordered_children(&refs, &parent, &nodes, |_, node| node.at);
+    // ordered.placed: Vec<(&Entity, &Node)>, sorted by (At, id)
+    // ordered.unplaced: children with no aggregate or no key
+}
+```
+
+The full runnable version is the `stainless_facts::refs` module doc. Reading a parent's children cold, without scanning the stream, is `read_subtree` in the entity index (below); general reverse references ("what points at X") come with #22. See [ADR-002](docs/adr/002-sub-entities-component-refs.md) for the decision and the rejected child-side alternative.
+
+## Entity index (`index` feature)
+
+A stream is read front to back, so showing one entity (one track out of a 7 MB stream) would mean scanning all of it. `EntityIndex` maps each entity to the positions of its lines, so `read` seeks straight to them. It is derived from the stream, always rebuildable, and deleting it is safe. It is V-blind: lines are classified by their entity alone, so lines with attributes this reader does not know are still indexed.
+
+```rust
+use stainless_facts::index::EntityIndex;
+
+// Load `data.facts.entities` and update it with what was appended since,
+// or build it if it is missing or unusable; saves it if anything changed.
+// A failed save is reported in `opened` (`Saved::Failed`), not as an error.
+let (index, opened) = EntityIndex::<String>::open_or_build(store.path())?;
+
+let positions = index.positions("item1");      // &[StreamPosition], ascending
+let facts = index.read::<MyValue, String, _>(store.path(), "item1")?;
+for fact in facts {
+    let fact = fact?;                          // inner Result: one per line
+    // ...
+}
+```
+
+`entities()` lists the indexed entities in first-appearance order. Lines whose entity does not decode as `E` are listed by `skipped()`.
+
+For a parent and everything it owns through component refs (see Sub-entities above), `read_subtree` reads the root and its transitive components, and returns the facts in log order with a `RefIndex` built from them:
+
+```rust
+use stainless_facts::index::read_subtree;
+
+let sub = read_subtree::<Entity, Value, String>(&index, store.path(), &root)?;
+// sub.facts: Vec<OpenFact<..>> in log order; sub.refs: RefIndex; sub.entities: root first
+let mut nodes: HashMap<Entity, Node> = HashMap::new();
+aggregate_open_facts_into_with(&mut nodes, sub.facts, |_| Node::default());
+let ordered = ordered_children(&sub.refs, &root, &nodes, |_, node| node.at);
+```
+
+Only the subtree's own entities are read, so a conflicting component edge from a parent outside the subtree is not visible; see the `read_subtree` docs.
+
+### Staleness and rebuild
+
+Before each use the index checks that the stream still extends what it indexed: the stream is not shorter than the indexed part (`Truncated`), the 4 KiB before the indexed end hash (FNV-1a 64) to what they did (`Replaced`), and lines previously skipped still do not decode as `E` (`EntityTypeChanged`). `update` rebuilds a stale index and reports why in `Update::Rebuilt`; `read` returns `IndexError::Stale` instead. The check is cheap, not exhaustive: a same-length change outside that window is not detected by `update`. `read` and `read_subtree` also check that each position they read is still a line start and that its line still belongs to its entity (else `Moved`), but a rewrite that keeps the entity goes unnoticed, so delete the sidecar after editing old lines by hand. See [ADR-003](docs/adr/003-entity-index-sidecar.md).
+
+### In a long-running process or a CLI
+
+`update` works in memory and only scans what was appended, so a long-running process (a node) can keep the `EntityIndex` in memory and call `update(store.path())` per request. A short-lived CLI benefits from the sidecar: `open_or_build` loads it, scans only the new tail, and saves it atomically. `FactStore` does not maintain the index on append.
+
+The index does blocking file I/O. From async code, call it inside `tokio::task::spawn_blocking`.
+
 ## Design Principles
 
 - **Immutable Facts**: Never modify history, only append
@@ -536,7 +642,7 @@ Domain time (`started_at`) lives in the value; the fact's timestamp is record ti
 
 - Compression support for large fact streams
 - Query DSL for time-travel queries
-- Index files for faster timestamp seeking
+- Reverse reference index ("what points at X", #22)
 - Snapshot/restore functionality
 
 ## Examples

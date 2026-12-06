@@ -14,7 +14,7 @@ watch:
 
 # check all feature combinations
 [group('build')]
-check-all: check-core check-io check-tokio
+check-all: check-core check-io check-index check-tokio
 
 [group('build')]
 check-core:
@@ -27,9 +27,14 @@ check-io:
     cargo check --features io
 
 [group('build')]
+check-index:
+    @echo "=== Checking: index (sync I/O + entity index) ==="
+    cargo check --features index
+
+[group('build')]
 check-tokio:
-    @echo "=== Checking: tokio (sync + async I/O) ==="
-    cargo check --features tokio
+    @echo "=== Checking: tokio (sync + async I/O + entity index) ==="
+    cargo check --features tokio,index
 
 # check the core build for wasm32 (requires the wasm32-unknown-unknown target)
 [group('build')]
@@ -41,7 +46,7 @@ check-wasm:
 
 # test all feature combinations
 [group('build')]
-test-all: test-core test-io test-tokio
+test-all: test-core test-io test-index test-tokio
 
 [group('build')]
 test-core:
@@ -54,15 +59,20 @@ test-io:
     cargo test --features io
 
 [group('build')]
+test-index:
+    @echo "=== Testing: index (sync I/O + entity index) ==="
+    cargo test --features index
+
+[group('build')]
 test-tokio:
-    @echo "=== Testing: tokio (sync + async I/O) ==="
-    cargo test --features tokio
+    @echo "=== Testing: tokio (sync + async I/O + entity index) ==="
+    cargo test --features tokio,index
 
 # === Clippy Commands ===
 
 # clippy all feature combinations
 [group('build')]
-clippy-all: clippy-core clippy-io clippy-tokio
+clippy-all: clippy-core clippy-io clippy-index clippy-tokio
 
 [group('build')]
 clippy-core:
@@ -75,9 +85,14 @@ clippy-io:
     cargo clippy --all-targets --features io -- -D warnings
 
 [group('build')]
+clippy-index:
+    @echo "=== Clippy: index (sync I/O + entity index) ==="
+    cargo clippy --all-targets --features index -- -D warnings
+
+[group('build')]
 clippy-tokio:
-    @echo "=== Clippy: tokio (sync + async I/O) ==="
-    cargo clippy --all-targets --features tokio -- -D warnings
+    @echo "=== Clippy: tokio (sync + async I/O + entity index) ==="
+    cargo clippy --all-targets --features tokio,index -- -D warnings
 
 # === Build Commands ===
 

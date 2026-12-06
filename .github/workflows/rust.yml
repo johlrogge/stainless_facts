@@ -10,7 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Test each feature set: core only (no features), sync I/O, and async I/O
+  # Test each feature set: core only (no features), sync I/O, sync I/O with
+  # the entity index, and async I/O (with the entity index too)
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -19,7 +20,8 @@ jobs:
         features:
           - { name: core, flags: "" }
           - { name: io, flags: "--features io" }
-          - { name: tokio, flags: "--features tokio" }
+          - { name: index, flags: "--features index" }
+          - { name: tokio, flags: "--features tokio,index" }
     name: test-${{ matrix.features.name }}-${{ matrix.rust }}
     steps:
     - uses: actions/checkout@v7
@@ -39,7 +41,8 @@ jobs:
         features:
           - { name: core, flags: "" }
           - { name: io, flags: "--features io" }
-          - { name: tokio, flags: "--features tokio" }
+          - { name: index, flags: "--features index" }
+          - { name: tokio, flags: "--features tokio,index" }
     name: clippy-${{ matrix.features.name }}
     steps:
     - uses: actions/checkout@v7
