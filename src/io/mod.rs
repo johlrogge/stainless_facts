@@ -6,6 +6,8 @@ mod common;
 
 // Sync I/O - available whenever this module is (io feature)
 mod sync;
+#[cfg(feature = "index")]
+pub(crate) use sync::{lines_at, LineCursor};
 pub use sync::{read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter};
 
 // Async I/O - only with tokio feature

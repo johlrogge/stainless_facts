@@ -28,6 +28,8 @@ default = []
 io = ["dep:fs2", "dep:parking_lot"]
 # Enable async I/O with tokio (implies io)
 tokio = ["io", "dep:tokio"]
+# Enable EntityIndex: per-entity line positions for a fact stream (implies io)
+index = ["io"]
 
 [dependencies]
 # Core dependencies (always included)

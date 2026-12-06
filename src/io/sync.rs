@@ -125,7 +125,7 @@ fn seek_to_line_boundary(file: &mut File, at: StreamPosition) -> Result<(), Read
 /// in `buf` without advancing `pos`. The next call continues reading into
 /// the same buffer. Whitespace-only lines are skipped, but `pos` still
 /// advances past them. I/O errors do not advance `pos`.
-struct LineCursor {
+pub(crate) struct LineCursor {
     reader: BufReader<File>,
     /// The line being read: a complete line (ending in `'\n'`) that was
     /// returned by the last call, or a partial line still waiting for its
@@ -137,7 +137,7 @@ struct LineCursor {
 
 impl LineCursor {
     /// Start reading `file` at `at`, which is checked to be a line boundary.
-    fn open_at(mut file: File, at: StreamPosition) -> Result<Self, ReadError> {
+    pub(crate) fn open_at(mut file: File, at: StreamPosition) -> Result<Self, ReadError> {
         seek_to_line_boundary(&mut file, at)?;
         Ok(Self {
             reader: BufReader::new(file),
@@ -146,8 +146,14 @@ impl LineCursor {
         })
     }
 
-    fn position(&self) -> StreamPosition {
+    pub(crate) fn position(&self) -> StreamPosition {
         StreamPosition::from_offset(self.pos)
+    }
+
+    /// The underlying file, at an unspecified offset.
+    #[cfg(feature = "index")]
+    pub(crate) fn into_file(self) -> File {
+        self.reader.into_inner()
     }
 
     /// The next complete, non-blank line, including its `'\n'`.
@@ -166,7 +172,7 @@ impl LineCursor {
     /// The start is correct when the line was accumulated over several
     /// calls (a partial line completed later) and when blank lines were
     /// skipped before it.
-    fn next_line_with_start(&mut self) -> Option<io::Result<(u64, &[u8])>> {
+    pub(crate) fn next_line_with_start(&mut self) -> Option<io::Result<(u64, &[u8])>> {
         if self.buf.last() == Some(&b'\n') {
             // Consumed by the previous call.
             self.buf.clear();
@@ -342,9 +348,9 @@ where
     S: DeserializeOwned,
 {
     let mut reader = BufReader::new(File::open(path)?);
-    lines_at(&mut reader, positions, |line| {
+    Ok(lines_at(&mut reader, positions, |line| {
         Fact::decode_bytes(line).map_err(ReadError::Deserialization)
-    })
+    })?)
 }
 
 /// Call `f` on the line starting at each of `positions`, in order.
@@ -357,7 +363,7 @@ pub(crate) fn lines_at<R, T>(
     reader: &mut R,
     positions: &[StreamPosition],
     mut f: impl FnMut(&[u8]) -> Result<T, ReadError>,
-) -> Result<Vec<Result<T, ReadError>>, ReadError>
+) -> io::Result<Vec<Result<T, ReadError>>>
 where
     R: BufRead + Seek,
 {

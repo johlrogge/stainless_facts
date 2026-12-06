@@ -44,6 +44,14 @@ pub use io::{
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
 pub use store::{FactIterator, FactStore, StoreError};
 
+// Entity index - only with index feature (implies io)
+#[cfg(feature = "index")]
+#[cfg_attr(docsrs, doc(cfg(feature = "index")))]
+pub mod index;
+#[cfg(feature = "index")]
+#[cfg_attr(docsrs, doc(cfg(feature = "index")))]
+pub use index::{EntityIndex, IndexError, Staleness, Update};
+
 // Async I/O - only with tokio feature. `AsyncFactStore` reports errors as
 // the same `StoreError` as `FactStore`.
 #[cfg(feature = "tokio")]
