@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Fold strategies implementing the ADR-001 retraction rule: the `live` module with `LiveSet<V, S>`, `Live`, `Stamp`, `Asserted` and `Retracted`, and the views `LatestWins`, `EarliestWins` and `Union`. A retract matches on value only and an absent retract is a no-op; a redundant re-assert adds no copy but refreshes recency and source if it is more recent; `update(op, &value, at, &source)` routes an unpacked fact to a set or view; ties on equal timestamps go by the set's own assert counter (log order). Needs only `V: Eq`, adds no dependency or feature, and the sets are `Serialize`/`Deserialize` for checkpoints (#13, README "Fold strategies")
+- `FactStreamReader::is_replaced` and `AsyncFactStreamReader::is_replaced`: whether the reader's open file is no longer the file at its path (replaced by a rename, or deleted), so a tailing reader can reopen
+- `WriteError::Replaced`: a writer's stream path was deleted (it is not recreated) or kept being replaced; nothing was written, and the writer stays usable
+
+### Fixed
+- Appends after a rename-replace of the stream no longer go to the unlinked old file. The writers (`FactStreamWriter`, `AsyncFactStreamWriter`, and so `FactStore` and `AsyncFactStore`) check under the write lock that their open file is still the file at their path (device and inode, on Unix), and reopen the path and retry if it is not. Not detected on other platforms
 
 ## [0.4.0] - 2026-12-06
 

@@ -304,8 +304,9 @@ Reads never block writes:
 - Readers take no locks and yield only complete (newline-terminated) lines, so a line still being appended is left for the next read
 - Writers take an exclusive file lock for the duration of each write and release it afterwards
 - `FactStore` also holds a mutex around appends, so the timestamp-ordering check and the write are atomic across threads
-- A write waits up to 5 s (`DEFAULT_LOCK_TIMEOUT`) for the lock before failing; change it with `FactStore::with_lock_timeout(Duration)` and read it with `lock_timeout()`
+- A write waits up to 5 s (`DEFAULT_LOCK_TIMEOUT`) in total for the lock before failing, including any reopens of a replaced stream; change it with `FactStore::with_lock_timeout(Duration)` and read it with `lock_timeout()`
 - Windows caveat: file locks there are mandatory (`LockFileEx`), so a read that overlaps a write can block or fail; on Unix they are advisory and readers are never blocked
+- Replaced streams: the lock belongs to the open file, and a rewrite that renames a new file over the stream's path replaces that file. On Unix, writers check under the lock that their open file is still the one at the path, and reopen and retry if not, so appends land in the new file rather than the unlinked old one. A rewriter must take the stream's exclusive lock, check that its open file is still the file at the path, and keep the lock until after the rename; otherwise a write can land on the unlinked file. A deleted stream is not recreated by a long-lived writer: its write fails with `WriteError::Replaced` and writes nothing. Readers keep reading the file they opened; a tailing reader can call `is_replaced()` and reopen (from the start: old positions do not carry over). Replacement is not detected on other platforms, so there replace a stream only while no writer or reader has it open
 
 ### Timestamp Ordering
 

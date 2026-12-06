@@ -2,6 +2,9 @@
 //
 // Sync I/O with io feature, async I/O with tokio feature
 
+// Used by the entity index; with `io` alone it is only exercised by tests.
+#[cfg_attr(not(feature = "index"), allow(dead_code))]
+pub(crate) mod atomic;
 mod common;
 
 // Sync I/O - available whenever this module is (io feature)
@@ -31,9 +34,9 @@ use thiserror::Error;
 /// the async writer, with the `tokio` feature).
 ///
 /// [`Serialization`](Self::Serialization),
-/// [`AlreadyLocked`](Self::AlreadyLocked) and
-/// [`LockTimeout`](Self::LockTimeout) are reported before anything is
-/// written. After an [`Io`](Self::Io) error from a write, the batch may
+/// [`AlreadyLocked`](Self::AlreadyLocked),
+/// [`LockTimeout`](Self::LockTimeout) and [`Replaced`](Self::Replaced) are
+/// reported before anything is written. After an [`Io`](Self::Io) error from a write, the batch may
 /// have been written in part or in full.
 ///
 /// New variants may be added in minor releases, so a `match` needs a
@@ -56,6 +59,31 @@ pub enum WriteError {
     /// writer's lock timeout.
     #[error("Failed to acquire lock within {0:?}")]
     LockTimeout(Duration),
+
+    /// The stream's path no longer leads to a fact stream file the writer
+    /// can append to: it was deleted (and not recreated), or it kept being
+    /// replaced while the writer reopened it.
+    ///
+    /// A writer checks, under the lock, that its open file is still the
+    /// file at its path. If the stream was replaced by renaming another
+    /// file over the path (as a rewrite does), the writer reopens the path
+    /// and retries, a bounded number of times, so its batch goes to the new
+    /// file rather than the unlinked old one. A missing path is not
+    /// recreated, since recreating a deleted stream silently would be
+    /// surprising.
+    ///
+    /// This protects writers only if the rewriter follows the same
+    /// protocol: a rewriter must take the stream's exclusive lock, check
+    /// that its open file is still the file at the path, and keep the lock
+    /// until after the rename; otherwise a write can land on the unlinked
+    /// file.
+    ///
+    /// Nothing was written. The writer stays usable: a later write checks
+    /// the path again, and appends once a stream file is back at the path.
+    /// Replacement by rename is detected only on Unix; a missing path is
+    /// reported on every platform.
+    #[error("The stream file was deleted or replaced and could not be reopened")]
+    Replaced,
 }
 
 /// An error from reading a fact stream with a [`FactStreamReader`],
