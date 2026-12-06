@@ -25,18 +25,20 @@ include = [
 [features]
 default = []
 # Enable FactStore and synchronous file I/O
-io = ["dep:fs2", "dep:parking_lot"]
+io = ["dep:fs2", "dep:parking_lot", "dep:thiserror"]
 # Enable async I/O with tokio (implies io)
 tokio = ["io", "dep:tokio"]
+# Enable EntityIndex: per-entity line positions for a fact stream (implies io)
+index = ["io"]
 
 [dependencies]
 # Core dependencies (always included)
 serde = { version = "1.0", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 serde_json = "1.0"
-thiserror = "1.0"
 
 # Sync I/O dependencies (only with io feature)
+thiserror = { version = "1.0", optional = true }
 fs2 = { version = "0.4", optional = true }
 parking_lot = { version = "0.12", optional = true }
 

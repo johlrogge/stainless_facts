@@ -533,6 +533,202 @@ fn sync_read_lines_at_rejects_invalid_position() {
 }
 
 // ============================================================================
+// read_facts_at: random access by position
+// ============================================================================
+
+/// Each line's start position, as written by `append_raw`.
+fn starts_of(lines: &[&[u8]]) -> Vec<StreamPosition> {
+    let mut at = 0u64;
+    lines
+        .iter()
+        .map(|line| {
+            let start = StreamPosition::from_offset(at);
+            at += line.len() as u64;
+            start
+        })
+        .collect()
+}
+
+fn read_at(
+    path: &std::path::Path,
+    positions: &[StreamPosition],
+) -> Vec<Result<TestFact, ReadError>> {
+    read_facts_at::<String, TestValue, String>(path, positions).unwrap()
+}
+
+fn assert_invalid(item: &Result<TestFact, ReadError>, at: StreamPosition) {
+    assert!(
+        matches!(item, Err(ReadError::InvalidPosition(p)) if *p == at),
+        "expected InvalidPosition({at:?}), got {item:?}"
+    );
+}
+
+#[test]
+fn read_facts_at_reads_each_line_in_the_order_of_positions() {
+    let temp = NamedTempFile::new().unwrap();
+    let path = temp.path();
+    let lines: Vec<String> = (1..=3)
+        .map(|n| format!("{}\n", numbered(n).to_line().unwrap()))
+        .collect();
+    let raw: Vec<&[u8]> = lines.iter().map(|l| l.as_bytes()).collect();
+    for line in &raw {
+        append_raw(path, line);
+    }
+    let starts = starts_of(&raw);
+
+    // Unsorted and duplicated.
+    let positions = [starts[2], starts[0], starts[2], starts[1], starts[0]];
+    let facts: Vec<TestFact> = read_at(path, &positions)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        facts,
+        vec![
+            numbered(3),
+            numbered(1),
+            numbered(3),
+            numbered(2),
+            numbered(1)
+        ]
+    );
+}
+
+#[test]
+fn read_facts_at_with_no_positions_reads_nothing() {
+    let temp = NamedTempFile::new().unwrap();
+    write_three_batches(temp.path());
+    assert!(read_at(temp.path(), &[]).is_empty());
+}
+
+#[test]
+fn read_facts_at_on_a_missing_file_is_an_outer_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = read_facts_at::<String, TestValue, String>(
+        dir.path().join("missing"),
+        &[StreamPosition::START],
+    );
+    assert!(matches!(result, Err(ReadError::Io(_))), "got {result:?}");
+}
+
+#[test]
+fn read_facts_at_reports_each_invalid_position_and_keeps_reading() {
+    let temp = NamedTempFile::new().unwrap();
+    let path = temp.path();
+    let first = format!("{}\n", numbered(1).to_line().unwrap());
+    let second = format!("{}\r\n", numbered(2).to_line().unwrap());
+    let tail = numbered(3).to_line().unwrap();
+    let raw: Vec<&[u8]> = vec![
+        first.as_bytes(),
+        b"\n",
+        b"  \t\r\n",
+        second.as_bytes(),
+        tail.as_bytes(), // unterminated
+    ];
+    for line in &raw {
+        append_raw(path, line);
+    }
+    let starts = starts_of(&raw);
+    let len = file_len(path);
+
+    let mid_line = StreamPosition::from_offset(starts[0].offset() + 3);
+    let at_eof = len;
+    let past_eof = StreamPosition::from_offset(len.offset() + 10);
+    let huge = StreamPosition::from_offset(u64::MAX);
+    let positions = [
+        starts[0], mid_line, starts[1], // blank "\n"
+        starts[2], // whitespace-only
+        starts[3], // CRLF line: valid
+        starts[4], // unterminated tail
+        at_eof, past_eof, huge, starts[0],
+    ];
+    let items = read_at(path, &positions);
+    assert_eq!(items.len(), positions.len());
+
+    assert_eq!(items[0].as_ref().unwrap(), &numbered(1));
+    assert_invalid(&items[1], mid_line);
+    assert_invalid(&items[2], starts[1]);
+    assert_invalid(&items[3], starts[2]);
+    assert_eq!(items[4].as_ref().unwrap(), &numbered(2));
+    assert_invalid(&items[5], starts[4]);
+    assert_invalid(&items[6], at_eof);
+    assert_invalid(&items[7], past_eof);
+    assert_invalid(&items[8], huge);
+    assert_eq!(items[9].as_ref().unwrap(), &numbered(1));
+}
+
+#[test]
+fn read_facts_at_position_in_the_middle_of_a_crlf_is_invalid() {
+    let temp = NamedTempFile::new().unwrap();
+    let path = temp.path();
+    let line = format!("{}\r\n", numbered(1).to_line().unwrap());
+    append_raw(path, line.as_bytes());
+    append_raw(
+        path,
+        format!("{}\n", numbered(2).to_line().unwrap()).as_bytes(),
+    );
+
+    // Between '\r' and '\n': the previous byte is '\r', not a boundary.
+    let between = StreamPosition::from_offset(line.len() as u64 - 1);
+    let items = read_at(path, &[between]);
+    assert_invalid(&items[0], between);
+}
+
+#[test]
+fn read_facts_at_reports_decode_errors_per_item() {
+    let temp = NamedTempFile::new().unwrap();
+    let path = temp.path();
+    let good = format!("{}\n", numbered(1).to_line().unwrap());
+    let unknown_tag = r#"["t1",{"t":"Rating","v":5},"2024-01-15T10:00:00Z","bob","Assert"]"#;
+    let unknown_tag = format!("{unknown_tag}\n");
+    let raw: Vec<&[u8]> = vec![
+        b"not json\n",
+        good.as_bytes(),
+        unknown_tag.as_bytes(),
+        b"\xff\xfe\n",
+    ];
+    for line in &raw {
+        append_raw(path, line);
+    }
+    let starts = starts_of(&raw);
+
+    let items = read_at(path, &[starts[0], starts[1], starts[2], starts[3]]);
+    assert!(matches!(items[0], Err(ReadError::Deserialization(_))));
+    assert_eq!(items[1].as_ref().unwrap(), &numbered(1));
+    assert!(matches!(items[2], Err(ReadError::Deserialization(_))));
+    assert!(matches!(items[3], Err(ReadError::Deserialization(_))));
+}
+
+#[test]
+fn read_facts_at_agrees_with_writer_positions() {
+    let temp = NamedTempFile::new().unwrap();
+    let path = temp.path();
+    let (batches, positions) = write_three_batches(path);
+
+    // Each batch end is the start of the next batch's first fact.
+    let items = read_at(path, &[positions[1], positions[0], StreamPosition::START]);
+    let facts: Vec<TestFact> = items.into_iter().map(Result::unwrap).collect();
+    assert_eq!(
+        facts,
+        vec![
+            batches[2][0].clone(),
+            batches[1][0].clone(),
+            batches[0][0].clone()
+        ]
+    );
+}
+
+#[test]
+fn read_facts_at_is_reexported_from_the_crate_root() {
+    let temp = NamedTempFile::new().unwrap();
+    write_three_batches(temp.path());
+    let items =
+        crate::read_facts_at::<String, TestValue, String>(temp.path(), &[StreamPosition::START])
+            .unwrap();
+    assert_eq!(items[0].as_ref().unwrap(), &numbered(1));
+}
+
+// ============================================================================
 // Write path: lock timeout, torn tails
 // ============================================================================
 

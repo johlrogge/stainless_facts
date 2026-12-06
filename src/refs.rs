@@ -443,6 +443,17 @@ where
             })
     }
 
+    /// Every target of a live component edge from `parent`, sorted by `E`,
+    /// whatever the target's [`owner`](Self::owner): unlike
+    /// [`children`](Self::children), conflicted targets are included.
+    #[cfg_attr(not(feature = "index"), allow(dead_code))]
+    pub(crate) fn component_targets(&self, parent: &E) -> impl Iterator<Item = &E> + '_ {
+        self.by_parent
+            .get(parent)
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+    }
+
     /// Whether `child` has at least one live component edge (it is not
     /// [`Owner::Orphan`]); like [`owner`](Self::owner) but never allocates.
     fn has_owner(&self, child: &E) -> bool {

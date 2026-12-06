@@ -126,6 +126,17 @@ where
         self.lock_timeout
     }
 
+    /// The path of the store's fact stream, as given to
+    /// [`open_or_create`](Self::open_or_create).
+    ///
+    /// With the `index` feature, open the stream's entity index with
+    /// `EntityIndex::open_or_build(store.path())`. The index does blocking
+    /// I/O, so call it from `tokio::task::spawn_blocking`. The store does not
+    /// maintain the index; bring it up to date when you read through it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Append a single fact, enforcing timestamp ordering.
     ///
     /// Returns the position just past the written fact; see
@@ -428,6 +439,15 @@ mod tests {
             AsyncFactStore::open_or_create(temp.path()).await.unwrap();
 
         assert_eq!(store.latest_timestamp().await, None);
+    }
+
+    #[tokio::test]
+    async fn test_path_is_the_path_it_was_opened_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("facts.stream");
+        let store: AsyncFactStore<String, TestValue, String> =
+            AsyncFactStore::open_or_create(&path).await.unwrap();
+        assert_eq!(store.path(), path.as_path());
     }
 
     #[tokio::test]
