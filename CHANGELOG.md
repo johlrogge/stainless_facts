@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Fold strategies implementing the ADR-001 retraction rule: the `live` module with `LiveSet<V, S>`, `Live`, `Stamp`, `Asserted` and `Retracted`, and the views `LatestWins`, `EarliestWins` and `Union`. A retract matches on value only and an absent retract is a no-op; a redundant re-assert adds no copy but refreshes recency and source if it is more recent; `update(op, &value, at, &source)` routes an unpacked fact to a set or view; ties on equal timestamps go by the set's own assert counter (log order). Needs only `V: Eq`, adds no dependency or feature, and the sets are `Serialize`/`Deserialize` for checkpoints (#13, README "Fold strategies")
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

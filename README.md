@@ -493,7 +493,7 @@ A retract is matched by value, never by timestamp or source. The rule (see [ADR-
 > - A fact's timestamp and source describe *that line*: when it was recorded and by whom. On a Retract they describe the retraction, never the assertion it cancels. They are never part of matching.
 > - `V`'s `Eq` is the retract identity, so it must be structural. Payloads that aren't `Eq` (e.g. floats with NaN) are unsuitable for retractable attributes. For unknown attributes, identity is `UnknownAttribute` equality (`t` plus JSON `v`). Note that JSON `1` and `1.0` differ.
 
-The `retracted_by` parameter of `FactAggregator::retract` is the provenance of the retraction, not a match key. The folds only dispatch facts to your aggregator and do not enforce the rule; your `retract` implements it (a reference implementation, `LiveSet`, is planned for 0.4.0).
+The `retracted_by` parameter of `FactAggregator::retract` is the provenance of the retraction, not a match key. The folds only dispatch facts to your aggregator and do not enforce the rule; your `retract` implements it, or delegates to `LiveSet` (see [Fold strategies](#fold-strategies)).
 
 ### Alignment with Datomic
 
@@ -516,6 +516,46 @@ enum MusicValue {
 ```
 
 Domain time (`started_at`) lives in the value; the fact's timestamp is record time. Retracting that exact value removes that one play, and a UI can list the live values, each carrying its id. Use a separate entity (`Play(id)` with its own attributes) only when a play has several independently retractable attributes.
+
+## Fold strategies
+
+The `live` module implements the retraction rule for you. `LiveSet<V, S>` holds the live values of one attribute on one entity, each with the stamp of its first and latest assert and the source of the latest. It needs only `V: Eq`, so float payloads (with a hand-written `Eq`) and `Attr`/`UnknownAttribute` work. Three thin views pick what an aggregate reads:
+
+- `LatestWins`: a scalar; `current()` is the most recently asserted live value.
+- `EarliestWins`: a scalar; `current()` is the first asserted live value.
+- `Union`: a multi-valued attribute; `values()` lists every live value in first-assert order.
+
+Feed each set from your aggregator's `apply` (it needs the timestamp), routing each attribute to its set with `update`, and use `is_empty()` for `is_retired`:
+
+```rust,ignore
+#[derive(Default)]
+struct Track {
+    bpm: LatestWins<u16, String>,
+    tags: Union<String, String>,
+}
+
+impl FactAggregator<TrackId, MusicValue, String> for Track {
+    fn apply(&mut self, fact: &Fact<TrackId, MusicValue, String>) {
+        let (op, at, by) = (fact.operation(), *fact.timestamp(), fact.source());
+        match fact.value() {
+            MusicValue::Bpm(bpm) => { self.bpm.update(op, bpm, at, by); }
+            MusicValue::Tag(tag) => { self.tags.update(op, tag, at, by); }
+        }
+    }
+    fn assert(&mut self, _: &MusicValue, _: &String) { unreachable!("apply handles every fact") }
+    fn retract(&mut self, _: &MusicValue, _: &String) { unreachable!("apply handles every fact") }
+    fn is_retired(&self) -> bool { self.bpm.is_empty() && self.tags.is_empty() }
+}
+```
+
+With Bpm 120 (t1, scanner), Bpm 130 (t2, user), Bpm 120 (t3, user), `bpm.current()` is 120: the re-assert of 120 adds no copy but makes it current again. Retracting 120 then falls back to 130.
+
+- A retract matches on value only; its timestamp and source are never compared. A retract of a value that is not live is a no-op.
+- A redundant re-assert adds no copy. It refreshes the value's latest stamp and source if it is more recent, and always keeps its first stamp, so a backdated re-assert changes nothing.
+- Recency is by timestamp, then by the set's own assert counter, so ties on equal timestamps go by log order. That order is fold-local: two folds agree on it if their sets saw the same-timestamp asserts in the same relative order, as byte-identical replicas do.
+- Live sets grow until old values are retracted. To replace a value, write `Retract(old)` and `Assert(new)` in one batch.
+
+The sets are `Serialize`/`Deserialize`, assert counter included, so a checkpointed fold resumes exactly. The `live` module docs have a complete, tested aggregator example.
 
 ## Sub-entities (component refs)
 
