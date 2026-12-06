@@ -29,6 +29,22 @@
 //! The check is cheap, not exhaustive: a change that keeps the stream at
 //! least as long and leaves those last 4 KiB intact is not detected.
 //!
+//! # Persistence
+//!
+//! [`update`](EntityIndex::update) works in memory. To keep an index
+//! between runs, [`save`](EntityIndex::save) it to a sidecar file next to
+//! the stream ([`sidecar_path`](EntityIndex::sidecar_path)) and
+//! [`load`](EntityIndex::load) it later, or let
+//! [`open_or_build`](EntityIndex::open_or_build) do all of it: load the
+//! sidecar and update it, or build from the stream if the sidecar is
+//! missing or unusable, then save if anything changed. If the stream is
+//! missing, nothing is saved.
+//!
+//! The sidecar is a single JSON object, version 1. Saving replaces it
+//! atomically. A sidecar for a different entity type (by
+//! [`std::any::type_name`]), or whose fields contradict each other, is not
+//! loaded.
+//!
 //! # Async
 //!
 //! The index does blocking file I/O. From async code, call it inside
@@ -38,14 +54,20 @@ use crate::codec::peek_entity_bytes;
 use crate::io::{lines_at, LineCursor, ReadError};
 use crate::{Fact, StreamPosition};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 use std::borrow::Borrow;
-use std::collections::HashMap;
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
 use std::hash::Hash;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+/// The sidecar's `format` field.
+const FORMAT: &str = "stainless-facts/entity-index";
+/// The sidecar format version this crate writes and reads.
+const VERSION: u64 = 1;
 
 /// How many bytes before [`EntityIndex::end`] the staleness check hashes.
 const ANCHOR_WINDOW: u64 = 4096;
@@ -62,7 +84,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// A fingerprint of the bytes `[end - len, end)` of the stream, where `len`
 /// is `min(end, 4096)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Anchor {
     len: u64,
     fnv1a64: u64,
@@ -127,6 +149,9 @@ pub enum Update {
         indexed: u64,
         /// Lines added to [`EntityIndex::skipped`].
         skipped: u64,
+        /// Whether [`EntityIndex::end`] moved. It can move with no lines
+        /// added, past blank lines.
+        end_moved: bool,
     },
     /// The index was stale and was rebuilt from the start of the stream.
     Rebuilt {
@@ -140,16 +165,17 @@ pub enum Update {
 }
 
 impl Update {
-    /// Whether the update changed the index's entities, positions or
-    /// skipped lines: always for [`Rebuilt`](Self::Rebuilt), and for
-    /// [`Extended`](Self::Extended) when it added a line.
-    ///
-    /// An update that only passed over blank lines moves
-    /// [`EntityIndex::end`] but reports `false`. Rescanning those lines
-    /// later adds nothing, so treating it as unchanged is harmless.
+    /// Whether the update changed the index, so a saved copy is out of
+    /// date: always for [`Rebuilt`](Self::Rebuilt), and for
+    /// [`Extended`](Self::Extended) when it added a line or moved
+    /// [`EntityIndex::end`] (also past blank lines only).
     pub fn changed(&self) -> bool {
         match *self {
-            Update::Extended { indexed, skipped } => indexed + skipped > 0,
+            Update::Extended {
+                indexed,
+                skipped,
+                end_moved,
+            } => end_moved || indexed + skipped > 0,
             Update::Rebuilt { .. } => true,
         }
     }
@@ -186,9 +212,132 @@ pub enum IndexError {
     #[error("Index lists an entity more than once")]
     DuplicateEntity,
 
+    /// The index file's fields contradict each other; the message names
+    /// the failed check.
+    #[error("Index is inconsistent: {0}")]
+    Inconsistent(&'static str),
+
     /// The index no longer describes the stream; see [`Staleness`].
     #[error("Index is stale: {0:?}")]
     Stale(Staleness),
+}
+
+/// What [`EntityIndex::open_or_build`] did.
+#[derive(Debug)]
+pub enum Opened {
+    /// The sidecar was loaded and brought up to date with the stream.
+    Updated(Update),
+    /// The sidecar could not be used, so the index was built from the
+    /// stream.
+    Built(Unusable),
+}
+
+/// Why [`EntityIndex::open_or_build`] could not use the sidecar.
+#[derive(Debug)]
+pub enum Unusable {
+    /// There was no sidecar.
+    Missing,
+    /// The sidecar could not be read or loaded: torn, not an index, a
+    /// different version or entity type, and so on.
+    Unreadable(IndexError),
+}
+
+/// The sidecar as written: borrowed from the index.
+#[derive(Serialize)]
+struct SidecarOut<'a, E> {
+    format: &'static str,
+    version: u64,
+    entity_type: &'static str,
+    end: StreamPosition,
+    anchor: Anchor,
+    indexed: u64,
+    skipped: &'a [StreamPosition],
+    entries: &'a [(E, Vec<StreamPosition>)],
+}
+
+/// The sidecar fields read once the header (format, version and entity
+/// type) has been checked. Other fields are ignored.
+#[derive(Deserialize)]
+struct SidecarIn<E> {
+    end: StreamPosition,
+    anchor: Anchor,
+    indexed: u64,
+    skipped: Vec<StreamPosition>,
+    entries: Vec<(E, Vec<StreamPosition>)>,
+}
+
+/// Check the sidecar header: a JSON object with this crate's format,
+/// version and the expected entity type.
+fn check_header(json: &JsonValue, expected: &str) -> Result<(), IndexError> {
+    let header = json.as_object().ok_or(IndexError::NotAnIndex)?;
+    if header.get("format").and_then(JsonValue::as_str) != Some(FORMAT) {
+        return Err(IndexError::NotAnIndex);
+    }
+    let version = header
+        .get("version")
+        .and_then(JsonValue::as_u64)
+        .ok_or(IndexError::NotAnIndex)?;
+    if version != VERSION {
+        return Err(IndexError::UnsupportedVersion {
+            found: version,
+            expected: VERSION,
+        });
+    }
+    let found = header
+        .get("entity_type")
+        .and_then(JsonValue::as_str)
+        .ok_or(IndexError::NotAnIndex)?;
+    if found != expected {
+        return Err(IndexError::EntityTypeMismatch {
+            found: found.to_owned(),
+            expected: expected.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Check that a loaded sidecar's fields agree with each other, naming the
+/// first failed check.
+fn check_consistency<E>(sidecar: &SidecarIn<E>) -> Result<(), &'static str> {
+    let end = sidecar.end;
+    let mut indexed = HashSet::new();
+    for (_, positions) in &sidecar.entries {
+        let last = positions.last().ok_or("empty positions list")?;
+        if !positions.windows(2).all(|w| w[0] < w[1]) {
+            return Err("positions not strictly ascending");
+        }
+        if *last >= end {
+            return Err("position at or past end");
+        }
+        for &position in positions {
+            if !indexed.insert(position) {
+                return Err("position under two entities");
+            }
+        }
+    }
+    if sidecar.indexed != indexed.len() as u64 {
+        return Err("indexed does not match the number of positions");
+    }
+    if !sidecar.skipped.windows(2).all(|w| w[0] < w[1]) {
+        return Err("skipped not strictly ascending");
+    }
+    if sidecar.skipped.last().is_some_and(|&last| last >= end) {
+        return Err("skipped position at or past end");
+    }
+    if sidecar.skipped.iter().any(|p| indexed.contains(p)) {
+        return Err("skipped position is also indexed");
+    }
+    if sidecar.anchor.len != end.offset().min(ANCHOR_WINDOW) {
+        return Err("anchor length is not min(end, 4096)");
+    }
+    Ok(())
+}
+
+/// Write `bytes` to a new file at `path` and flush it to disk.
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// The positions of each entity's lines in a fact stream.
@@ -264,6 +413,140 @@ where
         Ok(index)
     }
 
+    /// The sidecar path for `stream`: its path with `.entities` appended,
+    /// so `facts.stream` has the sidecar `facts.stream.entities` in the
+    /// same directory.
+    pub fn sidecar_path(stream: impl AsRef<Path>) -> PathBuf {
+        let mut path = stream.as_ref().as_os_str().to_owned();
+        path.push(".entities");
+        PathBuf::from(path)
+    }
+
+    /// Load an index saved with [`save`](Self::save).
+    ///
+    /// The stream is not checked here; the next [`update`](Self::update)
+    /// or [`read`](Self::read) checks it. The first `update` after a load
+    /// also re-checks the skipped lines, in case `E` changed so that they
+    /// now decode (see [`Staleness::EntityTypeChanged`]).
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::Io`] if the file cannot be read (`NotFound` if it does
+    /// not exist), [`IndexError::Json`] if it is not valid JSON (for
+    /// example torn) or its fields don't decode,
+    /// [`IndexError::NotAnIndex`], [`IndexError::UnsupportedVersion`],
+    /// [`IndexError::EntityTypeMismatch`] if it was saved for another
+    /// entity type (by [`std::any::type_name`]),
+    /// [`IndexError::DuplicateEntity`], and [`IndexError::Inconsistent`] if
+    /// the fields contradict each other: each entity's positions must be
+    /// non-empty, strictly ascending and before `end`, no position may be
+    /// under two entities, `indexed` must equal the number of positions,
+    /// the skipped positions must be strictly ascending, before `end` and
+    /// not indexed, and the anchor must cover `min(end, 4096)` bytes.
+    pub fn load(sidecar: impl AsRef<Path>) -> Result<Self, IndexError> {
+        let bytes = fs::read(sidecar)?;
+        let json: JsonValue = serde_json::from_slice(&bytes)?;
+        check_header(&json, std::any::type_name::<E>())?;
+        let sidecar: SidecarIn<E> = serde_json::from_value(json)?;
+
+        let mut slot = HashMap::with_capacity(sidecar.entries.len());
+        for (i, (entity, _)) in sidecar.entries.iter().enumerate() {
+            if slot.insert(entity.clone(), i).is_some() {
+                return Err(IndexError::DuplicateEntity);
+            }
+        }
+        check_consistency(&sidecar).map_err(IndexError::Inconsistent)?;
+        Ok(Self {
+            entries: sidecar.entries,
+            slot,
+            end: sidecar.end,
+            anchor: sidecar.anchor,
+            indexed: sidecar.indexed,
+            skipped: sidecar.skipped,
+            skipped_verified: false,
+        })
+    }
+
+    /// Save the index to `sidecar`, replacing it atomically.
+    ///
+    /// The sidecar is one JSON object (format version 1). It is written to
+    /// `<sidecar>.tmp.<process id>`, flushed to disk, and renamed over
+    /// `sidecar`, so a reader sees either the old sidecar or the new one,
+    /// and a crash leaves at worst a stray temporary file, which is
+    /// ignored. The directory is not flushed, and no lock is taken: save
+    /// from one thread at a time.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::Io`] if writing fails; `sidecar` is then unchanged.
+    pub fn save(&self, sidecar: impl AsRef<Path>) -> Result<(), IndexError> {
+        let sidecar = sidecar.as_ref();
+        let bytes = self.sidecar_bytes()?;
+        let mut tmp = sidecar.as_os_str().to_owned();
+        tmp.push(format!(".tmp.{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+
+        let result = write_synced(&tmp, &bytes).and_then(|()| fs::rename(&tmp, sidecar));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(result?)
+    }
+
+    /// Open the index for `stream` from its sidecar
+    /// ([`sidecar_path`](Self::sidecar_path)), bringing it up to date.
+    ///
+    /// If the sidecar loads, it is [updated](Self::update) and the result
+    /// is [`Opened::Updated`]. If it is missing or cannot be loaded, the
+    /// index is [built](Self::build) and the result is [`Opened::Built`]
+    /// with the reason. The sidecar is saved when the index changed: after
+    /// a build, or an update that [changed](Update::changed) it.
+    ///
+    /// A missing stream is treated as empty, and then no sidecar is
+    /// written, on either path: the empty index is returned, and an
+    /// existing sidecar is left as it is. So a stream whose directory does
+    /// not exist is not an error.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::Io`] if the stream cannot be read or the sidecar
+    /// cannot be saved.
+    pub fn open_or_build(stream: impl AsRef<Path>) -> Result<(Self, Opened), IndexError> {
+        let stream = stream.as_ref();
+        let sidecar = Self::sidecar_path(stream);
+        let (index, opened, changed) = match Self::load(&sidecar) {
+            Ok(mut index) => {
+                let update = index.update(stream)?;
+                (index, Opened::Updated(update), update.changed())
+            }
+            Err(e) => {
+                let unusable = match e {
+                    IndexError::Io(e) if e.kind() == io::ErrorKind::NotFound => Unusable::Missing,
+                    e => Unusable::Unreadable(e),
+                };
+                (Self::build(stream)?, Opened::Built(unusable), true)
+            }
+        };
+        if changed && stream.try_exists()? {
+            index.save(&sidecar)?;
+        }
+        Ok((index, opened))
+    }
+
+    /// The sidecar's bytes, as [`save`](Self::save) writes them.
+    fn sidecar_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&SidecarOut {
+            format: FORMAT,
+            version: VERSION,
+            entity_type: std::any::type_name::<E>(),
+            end: self.end,
+            anchor: self.anchor,
+            indexed: self.indexed,
+            skipped: &self.skipped,
+            entries: &self.entries,
+        })
+    }
+
     /// Bring the index up to date with `stream`, in memory.
     ///
     /// If the index still covers a prefix of the stream, the complete lines
@@ -292,12 +575,17 @@ where
             *self = Self::empty();
         }
 
+        let end_before = self.end;
         let (indexed, skipped) = match file {
             Some(file) => self.scan(file, len)?,
             None => (0, 0),
         };
         Ok(match reason {
-            None => Update::Extended { indexed, skipped },
+            None => Update::Extended {
+                indexed,
+                skipped,
+                end_moved: self.end != end_before,
+            },
             Some(reason) => Update::Rebuilt {
                 reason,
                 indexed,
@@ -485,7 +773,6 @@ mod tests {
     use proptest::prelude::*;
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
-    use std::io::Write as _;
     use std::path::Path;
     use tempfile::NamedTempFile;
 
@@ -542,6 +829,14 @@ mod tests {
         }
         std::fs::write(path, lines.concat()).unwrap();
         starts
+    }
+
+    fn extended(indexed: u64, skipped: u64, end_moved: bool) -> Update {
+        Update::Extended {
+            indexed,
+            skipped,
+            end_moved,
+        }
     }
 
     fn ok_facts<V>(
@@ -610,15 +905,24 @@ mod tests {
         let before = index.clone();
 
         let update = index.update(path).unwrap();
-        assert_eq!(
-            update,
-            Update::Extended {
-                indexed: 0,
-                skipped: 0
-            }
-        );
+        assert_eq!(update, extended(0, 0, false));
         assert!(!update.changed());
         assert_eq!(index, before);
+    }
+
+    #[test]
+    fn update_past_blank_lines_only_moves_end_and_is_a_change() {
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        write_lines(path, &[&line("a", 1)]);
+        let mut index = Index::build(path).unwrap();
+
+        append(path, b"\n  \r\n");
+        let update = index.update(path).unwrap();
+        assert_eq!(update, extended(0, 0, true));
+        assert!(update.changed());
+        assert_eq!(index.end(), file_len(path));
+        assert_eq!(index, Index::build(path).unwrap());
     }
 
     #[test]
@@ -633,13 +937,7 @@ mod tests {
         append(path, line("a", 2).as_bytes());
         let update = index.update(path).unwrap();
 
-        assert_eq!(
-            update,
-            Update::Extended {
-                indexed: 2,
-                skipped: 1
-            }
-        );
+        assert_eq!(update, extended(2, 1, true));
         assert!(update.changed());
         assert_eq!(index, Index::build(path).unwrap());
         assert_eq!(index.indexed(), 3);
@@ -660,23 +958,11 @@ mod tests {
         assert!(index.positions("b").is_empty());
 
         append(path, &tail.as_bytes()[..tail.len() - 1]);
-        assert_eq!(
-            index.update(path).unwrap(),
-            Update::Extended {
-                indexed: 0,
-                skipped: 0
-            }
-        );
+        assert_eq!(index.update(path).unwrap(), extended(0, 0, false));
         assert_eq!(index.end(), pos(first.len()));
 
         append(path, b"\n");
-        assert_eq!(
-            index.update(path).unwrap(),
-            Update::Extended {
-                indexed: 1,
-                skipped: 0
-            }
-        );
+        assert_eq!(index.update(path).unwrap(), extended(1, 0, true));
         assert_eq!(index.positions("b"), &[pos(first.len())]);
         assert_eq!(index.end(), file_len(path));
     }
@@ -817,13 +1103,7 @@ mod tests {
         assert_eq!(&bytes[..4], br#"["a""#);
         bytes[2] = b'z';
         std::fs::write(path, &bytes).unwrap();
-        assert_eq!(
-            index.update(path).unwrap(),
-            Update::Extended {
-                indexed: 0,
-                skipped: 0
-            }
-        );
+        assert_eq!(index.update(path).unwrap(), extended(0, 0, false));
         // The stale position still points at the changed line.
         let first = index.read::<Song, String, str>(path, "a").unwrap();
         assert_eq!(first[0].as_ref().unwrap().entity(), "z");
@@ -887,41 +1167,35 @@ mod tests {
         Str(String),
     }
 
-    /// `index` as if it had been loaded with entity type `Wide`: the same
-    /// positions, with the skipped lines not yet re-checked.
-    fn widen(index: EntityIndex<u64>) -> EntityIndex<Wide> {
-        let entries: Vec<(Wide, Vec<StreamPosition>)> = index
-            .entries
-            .into_iter()
-            .map(|(e, p)| (Wide::Num(e), p))
-            .collect();
-        let slot = entries
-            .iter()
-            .enumerate()
-            .map(|(i, (e, _))| (e.clone(), i))
-            .collect();
-        EntityIndex {
-            entries,
-            slot,
-            end: index.end,
-            anchor: index.anchor,
-            indexed: index.indexed,
-            skipped: index.skipped,
-            skipped_verified: false,
-        }
+    /// Index `stream` with entity type `u64`, save it, then relabel the
+    /// sidecar as written for `Wide` (as if `E` had evolved) and load it.
+    fn load_as_wide(stream: &Path) -> EntityIndex<Wide> {
+        let sidecar = EntityIndex::<u64>::sidecar_path(stream);
+        let narrow = EntityIndex::<u64>::build(stream).unwrap();
+        narrow.save(&sidecar).unwrap();
+        let text = std::fs::read_to_string(&sidecar).unwrap();
+        let relabelled = text.replace(
+            &format!(r#""entity_type":"{}""#, std::any::type_name::<u64>()),
+            &format!(r#""entity_type":"{}""#, std::any::type_name::<Wide>()),
+        );
+        assert_ne!(relabelled, text);
+        std::fs::write(&sidecar, relabelled).unwrap();
+        EntityIndex::<Wide>::load(&sidecar).unwrap()
     }
 
     #[test]
     fn skipped_line_that_now_decodes_rebuilds_with_entity_type_changed() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path();
+        let dir = tempfile::tempdir().unwrap();
+        let path = &dir.path().join("stream");
         let num = r#"[7,{"t":"Plays","v":1},"2024-01-15T10:00:00Z","bob","Assert"]"#;
         let starts = write_lines(path, &[&format!("{num}\n"), &line("a", 1), "junk\n"]);
 
         let narrow = EntityIndex::<u64>::build(path).unwrap();
         assert_eq!(narrow.skipped(), &[starts[1], starts[2]]);
 
-        let mut wide = widen(narrow);
+        let mut wide = load_as_wide(path);
+        assert!(!wide.skipped_verified);
+        assert_eq!(wide.positions(&Wide::Num(7)), &[starts[0]]);
         let update = wide.update(path).unwrap();
         assert_eq!(
             update,
@@ -937,20 +1211,14 @@ mod tests {
 
     #[test]
     fn skipped_lines_that_still_fail_are_verified_once_without_a_rebuild() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path();
+        let dir = tempfile::tempdir().unwrap();
+        let path = &dir.path().join("stream");
         let num = r#"[7,{"t":"Plays","v":1},"2024-01-15T10:00:00Z","bob","Assert"]"#;
         write_lines(path, &[&format!("{num}\n"), "junk\n"]);
 
-        let mut wide = widen(EntityIndex::<u64>::build(path).unwrap());
+        let mut wide = load_as_wide(path);
         assert!(!wide.skipped_verified);
-        assert_eq!(
-            wide.update(path).unwrap(),
-            Update::Extended {
-                indexed: 0,
-                skipped: 0
-            }
-        );
+        assert_eq!(wide.update(path).unwrap(), extended(0, 0, false));
         assert!(wide.skipped_verified);
         assert_eq!(wide, EntityIndex::<Wide>::build(path).unwrap());
     }
@@ -1173,24 +1441,560 @@ mod tests {
             let path = temp.path();
             std::fs::write(path, &bytes).unwrap();
             let full = Index::build(path).unwrap();
+            let full_bytes = full.sidecar_bytes().unwrap();
 
             for k in 0..=bytes.len() {
                 std::fs::write(path, &bytes[..k]).unwrap();
                 let mut index = Index::build(path).unwrap();
                 let indexed_before = index.indexed();
                 let skipped_before = index.skipped().len() as u64;
+                let end_before = index.end();
                 append(path, &bytes[k..]);
 
                 let update = index.update(path).unwrap();
                 match update {
-                    Update::Extended { indexed, skipped } => {
+                    Update::Extended { indexed, skipped, end_moved } => {
                         prop_assert_eq!(indexed_before + indexed, full.indexed(), "k = {}", k);
                         prop_assert_eq!(skipped_before + skipped, full.skipped().len() as u64, "k = {}", k);
+                        prop_assert_eq!(end_moved, end_before != full.end(), "k = {}", k);
                     }
                     other => prop_assert!(false, "k = {}: {:?}", k, other),
                 }
                 prop_assert_eq!(&index, &full, "k = {}", k);
+                prop_assert_eq!(index.sidecar_bytes().unwrap(), full_bytes.clone(), "k = {}", k);
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Persistence
+    // ------------------------------------------------------------------
+
+    /// A stream in a fresh directory, with a mix of lines.
+    fn stream_dir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("facts.stream");
+        write_lines(
+            &path,
+            &[&line("b", 1), &line("a", 1), "junk\n", "\n", &line("b", 2)],
+        );
+        (dir, path)
+    }
+
+    #[test]
+    fn sidecar_path_appends_entities_to_the_file_name() {
+        assert_eq!(
+            Index::sidecar_path("/data/facts.stream"),
+            PathBuf::from("/data/facts.stream.entities")
+        );
+        assert_eq!(
+            Index::sidecar_path("facts"),
+            PathBuf::from("facts.entities")
+        );
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let (_dir, path) = stream_dir();
+        let sidecar = Index::sidecar_path(&path);
+        let index = Index::build(&path).unwrap();
+        index.save(&sidecar).unwrap();
+
+        let loaded = Index::load(&sidecar).unwrap();
+        assert_eq!(loaded, index);
+        assert!(!loaded.skipped_verified);
+        assert_eq!(loaded.positions("b"), index.positions("b"));
+        let entities: Vec<&String> = loaded.entities().collect();
+        assert_eq!(entities, ["b", "a"]);
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            index.sidecar_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn sidecar_is_the_documented_json_object() {
+        let (_dir, path) = stream_dir();
+        let index = Index::build(&path).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&index.sidecar_bytes().unwrap()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let end = bytes.len() as u64;
+
+        let b = line("b", 1).len() as u64;
+        let a = line("a", 1).len() as u64;
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "format": "stainless-facts/entity-index",
+                "version": 1,
+                "entity_type": std::any::type_name::<String>(),
+                "end": end,
+                "anchor": {"len": end, "fnv1a64": fnv1a64(&bytes)},
+                "indexed": 3,
+                "skipped": [b + a],
+                "entries": [["b", [0, b + a + 5 + 1]], ["a", [b]]],
+            })
+        );
+        let keys: Vec<&String> = json.as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 8);
+    }
+
+    #[test]
+    fn fnv1a64_matches_the_reference_values() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn load_ignores_unknown_fields() {
+        let (_dir, path) = stream_dir();
+        let index = Index::build(&path).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&index.sidecar_bytes().unwrap()).unwrap();
+        json["future"] = serde_json::json!({"anything": [1, 2]});
+        let sidecar = Index::sidecar_path(&path);
+        std::fs::write(&sidecar, json.to_string()).unwrap();
+
+        assert_eq!(Index::load(&sidecar).unwrap(), index);
+    }
+
+    /// Edit the saved sidecar's JSON with `edit` and load it.
+    fn load_edited(edit: impl FnOnce(&mut serde_json::Value)) -> Result<Index, IndexError> {
+        let (_dir, path) = stream_dir();
+        let index = Index::build(&path).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&index.sidecar_bytes().unwrap()).unwrap();
+        edit(&mut json);
+        let sidecar = Index::sidecar_path(&path);
+        std::fs::write(&sidecar, json.to_string()).unwrap();
+        Index::load(&sidecar)
+    }
+
+    #[test]
+    fn load_rejects_each_kind_of_bad_sidecar() {
+        let not_an_index = load_edited(|j| j["format"] = "something-else".into());
+        assert!(
+            matches!(not_an_index, Err(IndexError::NotAnIndex)),
+            "{not_an_index:?}"
+        );
+
+        let no_format = load_edited(|j| {
+            j.as_object_mut().unwrap().remove("format");
+        });
+        assert!(
+            matches!(no_format, Err(IndexError::NotAnIndex)),
+            "{no_format:?}"
+        );
+
+        let not_object = load_edited(|j| *j = serde_json::json!([1, 2, 3]));
+        assert!(
+            matches!(not_object, Err(IndexError::NotAnIndex)),
+            "{not_object:?}"
+        );
+
+        let version = load_edited(|j| j["version"] = 2.into());
+        assert!(
+            matches!(
+                version,
+                Err(IndexError::UnsupportedVersion {
+                    found: 2,
+                    expected: 1
+                })
+            ),
+            "{version:?}"
+        );
+
+        let entity_type = load_edited(|j| j["entity_type"] = "u64".into());
+        assert!(
+            matches!(&entity_type, Err(IndexError::EntityTypeMismatch { found, expected })
+                if found == "u64" && expected == std::any::type_name::<String>()),
+            "{entity_type:?}"
+        );
+
+        let duplicate = load_edited(|j| {
+            let entries = j["entries"].as_array_mut().unwrap();
+            let first = entries[0].clone();
+            entries.push(first);
+        });
+        assert!(
+            matches!(duplicate, Err(IndexError::DuplicateEntity)),
+            "{duplicate:?}"
+        );
+
+        let bad_body = load_edited(|j| j["entries"] = "nope".into());
+        assert!(matches!(bad_body, Err(IndexError::Json(_))), "{bad_body:?}");
+
+        let missing = Index::load("/definitely/not/here.entities");
+        assert!(
+            matches!(&missing, Err(IndexError::Io(e)) if e.kind() == io::ErrorKind::NotFound),
+            "{missing:?}"
+        );
+    }
+
+    /// Load the saved sidecar edited by `edit` and expect
+    /// [`IndexError::Inconsistent`] naming `check`.
+    fn assert_inconsistent(check: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+        let loaded = load_edited(edit);
+        assert!(
+            matches!(loaded, Err(IndexError::Inconsistent(c)) if c == check),
+            "expected {check:?}: {loaded:?}"
+        );
+    }
+
+    /// The `end` and the skipped line's position of the [`stream_dir`]
+    /// sidecar.
+    fn end_and_skipped(j: &serde_json::Value) -> (u64, u64) {
+        (
+            j["end"].as_u64().unwrap(),
+            j["skipped"][0].as_u64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn load_rejects_an_empty_positions_list() {
+        assert_inconsistent("empty positions list", |j| {
+            j["entries"][1][1] = serde_json::json!([]);
+        });
+    }
+
+    #[test]
+    fn load_rejects_positions_that_are_not_strictly_ascending() {
+        assert_inconsistent("positions not strictly ascending", |j| {
+            j["entries"][0][1].as_array_mut().unwrap().reverse();
+        });
+        assert_inconsistent("positions not strictly ascending", |j| {
+            j["entries"][0][1] = serde_json::json!([0, 0]);
+            j["indexed"] = 3.into();
+        });
+    }
+
+    #[test]
+    fn load_rejects_a_position_at_or_past_end() {
+        assert_inconsistent("position at or past end", |j| {
+            let (end, _) = end_and_skipped(j);
+            j["entries"][1][1] = serde_json::json!([end]);
+        });
+    }
+
+    #[test]
+    fn load_rejects_a_position_under_two_entities() {
+        assert_inconsistent("position under two entities", |j| {
+            j["entries"][1][1] = serde_json::json!([0]);
+        });
+    }
+
+    #[test]
+    fn load_rejects_an_indexed_count_that_does_not_match() {
+        assert_inconsistent("indexed does not match the number of positions", |j| {
+            j["indexed"] = 4.into();
+        });
+    }
+
+    #[test]
+    fn load_rejects_skipped_that_is_not_strictly_ascending() {
+        assert_inconsistent("skipped not strictly ascending", |j| {
+            let (_, s) = end_and_skipped(j);
+            j["skipped"] = serde_json::json!([s, s]);
+        });
+    }
+
+    #[test]
+    fn load_rejects_a_skipped_position_at_or_past_end() {
+        assert_inconsistent("skipped position at or past end", |j| {
+            let (end, s) = end_and_skipped(j);
+            j["skipped"] = serde_json::json!([s, end]);
+        });
+    }
+
+    #[test]
+    fn load_rejects_a_skipped_position_that_is_also_indexed() {
+        assert_inconsistent("skipped position is also indexed", |j| {
+            let (_, s) = end_and_skipped(j);
+            j["skipped"] = serde_json::json!([0, s]);
+        });
+    }
+
+    #[test]
+    fn load_rejects_an_anchor_length_other_than_min_of_end_and_window() {
+        assert_inconsistent("anchor length is not min(end, 4096)", |j| {
+            let (end, _) = end_and_skipped(j);
+            j["anchor"]["len"] = (end - 1).into();
+        });
+    }
+
+    #[test]
+    fn load_accepts_an_anchor_capped_at_the_window_on_a_long_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.stream");
+        let lines: Vec<String> = (0..400).map(|n| line("e", n)).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        write_lines(&path, &refs);
+        assert!(std::fs::metadata(&path).unwrap().len() > ANCHOR_WINDOW);
+        let sidecar = Index::sidecar_path(&path);
+        let index = Index::build(&path).unwrap();
+        index.save(&sidecar).unwrap();
+        assert_eq!(Index::load(&sidecar).unwrap(), index);
+    }
+
+    #[test]
+    fn open_or_build_rebuilds_from_an_inconsistent_sidecar() {
+        let (_dir, path) = stream_dir();
+        let sidecar = Index::sidecar_path(&path);
+        let built = Index::build(&path).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&built.sidecar_bytes().unwrap()).unwrap();
+        json["indexed"] = 99.into();
+        std::fs::write(&sidecar, json.to_string()).unwrap();
+
+        let (index, opened) = Index::open_or_build(&path).unwrap();
+        assert!(
+            matches!(
+                opened,
+                Opened::Built(Unusable::Unreadable(IndexError::Inconsistent(_)))
+            ),
+            "{opened:?}"
+        );
+        assert_eq!(index, built);
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            built.sidecar_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn open_or_build_without_a_sidecar_builds_and_saves() {
+        let (_dir, path) = stream_dir();
+        let (index, opened) = Index::open_or_build(&path).unwrap();
+        assert!(
+            matches!(opened, Opened::Built(Unusable::Missing)),
+            "{opened:?}"
+        );
+        assert_eq!(index, Index::build(&path).unwrap());
+        assert_eq!(Index::load(Index::sidecar_path(&path)).unwrap(), index);
+    }
+
+    #[test]
+    fn open_or_build_on_a_missing_stream_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.stream");
+        let (index, opened) = Index::open_or_build(&path).unwrap();
+        assert!(
+            matches!(opened, Opened::Built(Unusable::Missing)),
+            "{opened:?}"
+        );
+        assert_eq!(index.end(), StreamPosition::START);
+        assert_eq!(index.entities().len(), 0);
+        assert!(
+            !Index::sidecar_path(&path).exists(),
+            "no sidecar is written"
+        );
+    }
+
+    #[test]
+    fn open_or_build_on_a_stream_in_a_missing_directory_is_empty_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-such-dir").join("facts.stream");
+        let (index, opened) = Index::open_or_build(&path).unwrap();
+        assert!(
+            matches!(opened, Opened::Built(Unusable::Missing)),
+            "{opened:?}"
+        );
+        assert_eq!(index.end(), StreamPosition::START);
+        assert_eq!(index.entities().len(), 0);
+        assert!(!dir.path().join("no-such-dir").exists());
+    }
+
+    #[test]
+    fn open_or_build_after_the_stream_was_deleted_keeps_the_old_sidecar() {
+        let (_dir, path) = stream_dir();
+        let sidecar = Index::sidecar_path(&path);
+        let _ = Index::open_or_build(&path).unwrap();
+        let old = std::fs::read(&sidecar).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        let (index, opened) = Index::open_or_build(&path).unwrap();
+        assert!(
+            matches!(
+                opened,
+                Opened::Updated(Update::Rebuilt {
+                    reason: Staleness::Truncated { len: 0, .. },
+                    ..
+                })
+            ),
+            "{opened:?}"
+        );
+        assert_eq!(index.end(), StreamPosition::START);
+        assert_eq!(index.entities().len(), 0);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), old);
+    }
+
+    #[test]
+    fn open_or_build_updates_a_saved_sidecar_and_saves_only_when_changed() {
+        let (_dir, path) = stream_dir();
+        let sidecar = Index::sidecar_path(&path);
+        let _ = Index::open_or_build(&path).unwrap();
+
+        // Unchanged: not rewritten, so an extra field survives.
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        json["probe"] = serde_json::json!(true);
+        std::fs::write(&sidecar, json.to_string()).unwrap();
+        let (index, opened) = Index::open_or_build(&path).unwrap();
+        assert!(
+            matches!(opened, Opened::Updated(u) if u == extended(0, 0, false)),
+            "{opened:?}"
+        );
+        assert!(std::fs::read_to_string(&sidecar).unwrap().contains("probe"));
+        assert_eq!(index, Index::build(&path).unwrap());
+
+        // Appended: extended and saved.
+        append(&path, line("c", 1).as_bytes());
+        let (index, opened) = Index::open_or_build(&path).unwrap();
+        assert!(
+            matches!(opened, Opened::Updated(u) if u == extended(1, 0, true)),
+            "{opened:?}"
+        );
+        assert_eq!(index, Index::build(&path).unwrap());
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            index.sidecar_bytes().unwrap()
+        );
+
+        // Blank lines only: end moved, saved.
+        append(&path, b"\n\n");
+        let (index, opened) = Index::open_or_build(&path).unwrap();
+        assert!(
+            matches!(opened, Opened::Updated(u) if u == extended(0, 0, true)),
+            "{opened:?}"
+        );
+        assert_eq!(Index::load(&sidecar).unwrap().end(), index.end());
+
+        // Replaced: rebuilt and saved.
+        write_lines(&path, &[&line("z", 1), &line("y", 1), &line("x", 1)]);
+        let (index, opened) = Index::open_or_build(&path).unwrap();
+        assert!(
+            matches!(opened, Opened::Updated(Update::Rebuilt { .. })),
+            "{opened:?}"
+        );
+        assert_eq!(index, Index::build(&path).unwrap());
+        assert_eq!(Index::load(&sidecar).unwrap(), index);
+    }
+
+    #[test]
+    fn open_or_build_rebuilds_from_each_kind_of_unreadable_sidecar() {
+        type Edit = fn(&mut serde_json::Value);
+        let edits: [(&str, Edit); 5] = [
+            ("format", |j| j["format"] = "other".into()),
+            ("version", |j| j["version"] = 99.into()),
+            ("entity_type", |j| j["entity_type"] = "u64".into()),
+            ("duplicate", |j| {
+                let entries = j["entries"].as_array_mut().unwrap();
+                let first = entries[0].clone();
+                entries.push(first);
+            }),
+            ("body", |j| j["skipped"] = "nope".into()),
+        ];
+        for (name, edit) in edits {
+            let (_dir, path) = stream_dir();
+            let sidecar = Index::sidecar_path(&path);
+            let built = Index::build(&path).unwrap();
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&built.sidecar_bytes().unwrap()).unwrap();
+            edit(&mut json);
+            std::fs::write(&sidecar, json.to_string()).unwrap();
+
+            let (index, opened) = Index::open_or_build(&path).unwrap();
+            assert!(
+                matches!(opened, Opened::Built(Unusable::Unreadable(_))),
+                "{name}: {opened:?}"
+            );
+            assert_eq!(index, built, "{name}");
+            // The bad sidecar was replaced with a good one.
+            assert_eq!(Index::load(&sidecar).unwrap(), built, "{name}");
+        }
+    }
+
+    #[test]
+    fn stray_temporary_file_is_ignored() {
+        let (_dir, path) = stream_dir();
+        let sidecar = Index::sidecar_path(&path);
+        let mut stray = sidecar.clone().into_os_string();
+        stray.push(".tmp.999999");
+        let stray = PathBuf::from(stray);
+        std::fs::write(&stray, b"{\"half\": ").unwrap();
+
+        let (_, opened) = Index::open_or_build(&path).unwrap();
+        assert!(
+            matches!(opened, Opened::Built(Unusable::Missing)),
+            "{opened:?}"
+        );
+        let (index, opened) = Index::open_or_build(&path).unwrap();
+        assert!(matches!(opened, Opened::Updated(_)), "{opened:?}");
+        assert_eq!(index, Index::build(&path).unwrap());
+        assert_eq!(std::fs::read(&stray).unwrap(), b"{\"half\": ");
+    }
+
+    #[test]
+    fn save_leaves_no_temporary_file_behind() {
+        let (dir, path) = stream_dir();
+        let _ = Index::open_or_build(&path).unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_into_a_read_only_directory_fails_and_keeps_the_old_sidecar() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = stream_dir();
+        let sidecar = Index::sidecar_path(&path);
+        let _ = Index::open_or_build(&path).unwrap();
+        let old = std::fs::read(&sidecar).unwrap();
+        append(&path, line("c", 1).as_bytes());
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dir.path().join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            // Running with privileges that bypass permissions.
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let mut index = Index::load(&sidecar).unwrap();
+        let _ = index.update(&path).unwrap();
+        let saved = index.save(&sidecar);
+        let opened = Index::open_or_build(&path);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(matches!(saved, Err(IndexError::Io(_))), "{saved:?}");
+        assert!(matches!(opened, Err(IndexError::Io(_))), "{opened:?}");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), old);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn torn_sidecar_is_rebuilt(s in stream(10), cut in any::<prop::sample::Index>()) {
+            let (bytes, _) = render(&s);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("facts.stream");
+            std::fs::write(&path, &bytes).unwrap();
+            let built = Index::build(&path).unwrap();
+            let sidecar_bytes = built.sidecar_bytes().unwrap();
+            let k = cut.index(sidecar_bytes.len());
+            let sidecar = Index::sidecar_path(&path);
+            std::fs::write(&sidecar, &sidecar_bytes[..k]).unwrap();
+
+            let (index, opened) = Index::open_or_build(&path).unwrap();
+            prop_assert!(matches!(opened, Opened::Built(Unusable::Unreadable(_))), "k = {}: {:?}", k, opened);
+            prop_assert_eq!(&index, &built);
+            prop_assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_bytes);
         }
     }
 }

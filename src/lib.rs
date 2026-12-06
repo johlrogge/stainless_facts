@@ -50,7 +50,7 @@ pub use store::{FactIterator, FactStore, StoreError};
 pub mod index;
 #[cfg(feature = "index")]
 #[cfg_attr(docsrs, doc(cfg(feature = "index")))]
-pub use index::{EntityIndex, IndexError, Staleness, Update};
+pub use index::{EntityIndex, IndexError, Opened, Staleness, Unusable, Update};
 
 // Async I/O - only with tokio feature. `AsyncFactStore` reports errors as
 // the same `StoreError` as `FactStore`.
