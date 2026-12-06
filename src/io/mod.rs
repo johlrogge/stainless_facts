@@ -59,6 +59,24 @@ pub enum WriteError {
     /// writer's lock timeout.
     #[error("Failed to acquire lock within {0:?}")]
     LockTimeout(Duration),
+
+    /// The stream's path no longer leads to a fact stream file the writer
+    /// can append to: it was deleted (and not recreated), or it kept being
+    /// replaced while the writer reopened it.
+    ///
+    /// A writer checks, under the lock, that its open file is still the
+    /// file at its path. If the stream was replaced by renaming another
+    /// file over the path (as a rewrite does), the writer reopens the path
+    /// and retries, a bounded number of times, so its batch goes to the new
+    /// file rather than the unlinked old one. A missing path is not
+    /// recreated, since recreating a deleted stream silently would be
+    /// surprising.
+    ///
+    /// Nothing was written. The writer stays usable: a later write checks
+    /// the path again, and appends once a stream file is back at the path.
+    /// Only reported on Unix; elsewhere replacement is not detected.
+    #[error("The stream file was deleted or replaced and could not be reopened")]
+    Replaced,
 }
 
 /// An error from reading a fact stream with a [`FactStreamReader`],

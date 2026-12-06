@@ -26,7 +26,9 @@ use std::time::Duration;
 /// stream's exclusive file lock, waiting up to the store's lock timeout
 /// ([`DEFAULT_LOCK_TIMEOUT`](crate::store::DEFAULT_LOCK_TIMEOUT) unless set
 /// with [`with_lock_timeout`](Self::with_lock_timeout)) for writers in
-/// other processes. Readers take no lock.
+/// other processes. Readers take no lock. An append waiting for the lock
+/// when the stream is replaced by rename lands in the new file (on Unix),
+/// as for the sync store.
 ///
 /// # Examples
 ///
@@ -174,8 +176,9 @@ where
     /// *before* the write, and rolled back only on errors that prove nothing
     /// was written ([`WriteError::AlreadyLocked`](crate::WriteError::AlreadyLocked),
     /// [`WriteError::LockTimeout`](crate::WriteError::LockTimeout),
-    /// [`WriteError::Serialization`](crate::WriteError::Serialization), or an
-    /// error opening the file). After any other error the cache stays
+    /// [`WriteError::Serialization`](crate::WriteError::Serialization),
+    /// [`WriteError::Replaced`](crate::WriteError::Replaced), or an error
+    /// opening the file). After any other error the cache stays
     /// conservatively ahead.
     ///
     /// # Cancellation

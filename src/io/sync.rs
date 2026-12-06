@@ -4,9 +4,9 @@ use super::common;
 use super::{ReadError, WriteError};
 use crate::{Fact, StreamPosition};
 use serde::{de::DeserializeOwned, Serialize};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Appends batches of facts to a fact stream file.
@@ -23,8 +23,25 @@ use std::time::Duration;
 /// On Windows, the lock is taken with `LockFileEx`, which is *mandatory*
 /// locking: while a write is in progress, reads of the file can block or
 /// fail.
+///
+/// # Replaced streams
+///
+/// The lock belongs to the open file, not to the path. A rewrite that
+/// renames a new file over the path replaces the file, and a writer still
+/// holding the old one would append to a file that is no longer reachable:
+/// its facts would be lost. So the writer remembers its path, and on Unix
+/// each write checks under the lock that the open file is still the file at
+/// the path (same device and inode). If it is not, the writer reopens the
+/// path and retries, so the batch lands in the new file. If the path is
+/// missing (the stream was deleted), it is not recreated: the write fails
+/// with [`WriteError::Replaced`] and writes nothing, and a later write
+/// appends once a stream file is back at the path.
+///
+/// On other platforms, replacement is not detected: replace a stream only
+/// while no writer has it open.
 pub struct FactStreamWriter {
     file: File,
+    path: PathBuf,
     lock_timeout: Duration,
 }
 
@@ -48,13 +65,11 @@ impl FactStreamWriter {
         timeout: Duration,
     ) -> Result<Self, WriteError> {
         // Read access lets a writer check for a torn tail before appending.
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)?;
+        let path = path.as_ref().to_path_buf();
+        let file = common::open_for_append(&path, true)?;
         Ok(Self {
             file,
+            path,
             lock_timeout: timeout,
         })
     }
@@ -74,6 +89,15 @@ impl FactStreamWriter {
     /// the write lock: the end of the stream once this batch is on disk.
     /// Reading from it (with [`FactStreamReader::open_at`]) yields exactly
     /// the facts written after this batch.
+    ///
+    /// If the stream was replaced by a rename since the writer opened it,
+    /// the batch goes to the new file; see [Replaced
+    /// streams](Self#replaced-streams).
+    ///
+    /// # Errors
+    ///
+    /// See [`WriteError`]. [`WriteError::Replaced`] if the path is missing
+    /// or kept being replaced; nothing is written then.
     pub fn write_batch<E, V, S>(
         &mut self,
         facts: &[Fact<E, V, S>],
@@ -84,14 +108,14 @@ impl FactStreamWriter {
         S: Serialize,
     {
         let buffer = common::serialize_batch(facts)?;
-        common::append_locked(&self.file, self.lock_timeout, buffer)
+        common::append_locked(&mut self.file, &self.path, self.lock_timeout, buffer)
     }
 
     /// The current end of the stream, taken under the exclusive lock (so no
     /// write is in progress) after repairing a torn tail. The result is a
     /// line boundary.
     pub(crate) fn end_position(&mut self) -> Result<StreamPosition, WriteError> {
-        common::append_locked(&self.file, self.lock_timeout, Vec::new())
+        common::append_locked(&mut self.file, &self.path, self.lock_timeout, Vec::new())
     }
 }
 
@@ -222,8 +246,20 @@ impl LineCursor {
 /// On Windows, writers lock with `LockFileEx`, which is mandatory locking,
 /// so a read can block or fail while a write is in progress; see
 /// [`FactStreamWriter`].
+///
+/// # Replaced streams
+///
+/// The reader keeps reading the file it opened. If the stream is rewritten
+/// by renaming a new file over its path, the reader goes on reading the
+/// old, unlinked file and never sees what is appended to the new one. A
+/// tailing reader can call [`is_replaced`](Self::is_replaced) (for example
+/// when it reaches the end of the stream) and reopen the path if it
+/// returns `true`. Positions from the old file are not valid in the new
+/// one, so reopen from [`StreamPosition::START`] unless the rewriter says
+/// otherwise.
 pub struct FactStreamReader<E, V, S> {
     cursor: LineCursor,
+    path: PathBuf,
     _phantom: std::marker::PhantomData<(E, V, S)>,
 }
 
@@ -246,8 +282,10 @@ impl<E, V, S> FactStreamReader<E, V, S> {
     /// [`ReadError::InvalidPosition`] if `at` is past the end of the file or
     /// is not at the start of a line.
     pub fn open_at(path: impl AsRef<Path>, at: StreamPosition) -> Result<Self, ReadError> {
+        let path = path.as_ref().to_path_buf();
         Ok(Self {
-            cursor: LineCursor::open_at(File::open(path)?, at)?,
+            cursor: LineCursor::open_at(File::open(&path)?, at)?,
+            path,
             _phantom: std::marker::PhantomData,
         })
     }
@@ -259,6 +297,23 @@ impl<E, V, S> FactStreamReader<E, V, S> {
     /// file ends in an unterminated line.
     pub fn position(&self) -> StreamPosition {
         self.cursor.position()
+    }
+
+    /// Whether the file this reader has open is no longer the file at the
+    /// path it was opened with: the stream was replaced (for example by a
+    /// rewrite that renamed a new file over the path) or deleted.
+    ///
+    /// Appends do not replace the stream. On Unix, the files are compared
+    /// by device and inode. On other platforms, replacement is not
+    /// detected: this returns `true` only if the path is missing.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error reading the metadata of the open file or the path,
+    /// other than the path being missing.
+    pub fn is_replaced(&self) -> io::Result<bool> {
+        let file = self.cursor.reader.get_ref();
+        Ok(common::Identity::check(file, &self.path)? != common::Identity::Same)
     }
 }
 
@@ -412,6 +467,7 @@ fn read_line_at<R: BufRead + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::io::Write as _;
     use tempfile::NamedTempFile;
 

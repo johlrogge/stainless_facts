@@ -66,6 +66,12 @@ pub enum StoreError {
 /// timestamp check uses this store's cache only, so it does not order
 /// appends made through other stores or processes.
 ///
+/// If the stream is rewritten by renaming a new file over its path while
+/// an append is waiting for the lock, the append lands in the new file (on
+/// Unix; see [Replaced streams](FactStreamWriter#replaced-streams)). The
+/// cached latest timestamp is not re-read, so after a rewrite that removed
+/// facts it may be ahead of the file; reopen the store to refresh it.
+///
 /// Readers ([`read_at`](Self::read_at), [`iter`](Self::iter)) take no
 /// lock: they never block appends, and appends never block them (except on
 /// Windows; see [`FactStreamReader`]).
@@ -216,8 +222,8 @@ where
     /// The cached latest timestamp is advanced to the batch's maximum
     /// *before* the write. It is rolled back only on errors that prove
     /// nothing was written ([`WriteError::AlreadyLocked`],
-    /// [`WriteError::LockTimeout`], [`WriteError::Serialization`], or an
-    /// error opening the file). After any other error, the batch may have
+    /// [`WriteError::LockTimeout`], [`WriteError::Serialization`],
+    /// [`WriteError::Replaced`], or an error opening the file). After any other error, the batch may have
     /// been written in part or in full, so the cache stays conservatively
     /// ahead: a later append earlier than this batch's maximum is rejected.
     /// Ordering is preserved because the cache is advanced first.
@@ -374,13 +380,17 @@ pub(crate) fn check_batch_order<E, V, S>(
 }
 
 /// Whether a failed [`write_batch`](FactStreamWriter::write_batch) proves
-/// that nothing was written: the lock was never taken, or the batch failed
-/// to encode (which happens before the lock is taken). Any other error may
-/// follow a partial or complete write.
+/// that nothing was written: the lock was never taken, the batch failed to
+/// encode (which happens before the lock is taken), or the stream's path
+/// no longer led to a writable stream ([`WriteError::Replaced`], reported
+/// before writing). Any other error may follow a partial or complete write.
 pub(crate) fn nothing_written(e: &WriteError) -> bool {
     matches!(
         e,
-        WriteError::AlreadyLocked | WriteError::LockTimeout(_) | WriteError::Serialization(_)
+        WriteError::AlreadyLocked
+            | WriteError::LockTimeout(_)
+            | WriteError::Serialization(_)
+            | WriteError::Replaced
     )
 }
 
@@ -1152,6 +1162,60 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(reopened, rest);
+    }
+
+    /// An append that opened the stream and is waiting for its lock when the
+    /// stream is replaced by rename lands in the new file, not the unlinked
+    /// old one.
+    #[cfg(unix)]
+    #[test]
+    fn test_append_waiting_for_the_lock_across_a_rename_replace_lands_in_the_new_file() {
+        use fs2::FileExt;
+        use std::io::{Read, Seek, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("facts.stream");
+        let store: FactStore<String, TestValue, String> = FactStore::open_or_create(&path).unwrap();
+        let a = count_fact(1, at("10:00:00"));
+        store.append(a.clone()).unwrap();
+
+        // Hold the old file's lock, so the append opens it and then waits.
+        let mut old = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        old.try_lock_exclusive().unwrap();
+
+        let b = count_fact(2, at("10:01:00"));
+        let c = count_fact(3, at("10:02:00"));
+        std::thread::scope(|scope| {
+            let appending = scope.spawn(|| store.append(c.clone()));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+
+            let tmp = dir.path().join("facts.stream.rewrite");
+            let mut new = std::fs::File::create(&tmp).unwrap();
+            writeln!(new, "{}", b.to_line().unwrap()).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+            FileExt::unlock(&old).unwrap();
+
+            appending.join().unwrap().unwrap();
+        });
+
+        let written: Vec<_> = store
+            .read_at(StreamPosition::START)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(written, vec![b, c]);
+        let mut old_bytes = String::new();
+        old.seek(std::io::SeekFrom::Start(0)).unwrap();
+        old.read_to_string(&mut old_bytes).unwrap();
+        assert_eq!(old_bytes, format!("{}\n", a.to_line().unwrap()));
+    }
+
+    #[test]
+    fn test_replaced_proves_nothing_was_written() {
+        assert!(nothing_written(&WriteError::Replaced));
     }
 
     #[test]

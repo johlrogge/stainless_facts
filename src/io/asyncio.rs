@@ -3,7 +3,7 @@ use super::{ReadError, WriteError};
 use crate::{Fact, StreamPosition};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs::File;
@@ -27,9 +27,23 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 /// On Windows, the lock is taken with `LockFileEx`, which is *mandatory*
 /// locking: while a write is in progress, reads of the file can block or
 /// fail.
+///
+/// # Replaced streams
+///
+/// The same as [`FactStreamWriter`](crate::FactStreamWriter#replaced-streams):
+/// on Unix, each write checks under the lock that the open file is still
+/// the file at the writer's path, and reopens the path and retries if a new
+/// file was renamed over it, so the batch lands in the new file. A missing
+/// path is not recreated: the write fails with [`WriteError::Replaced`].
+/// The reopened file is kept for later writes. If a write's future is
+/// dropped after its blocking task has reopened the file, the writer keeps
+/// its old handle, and the next write detects the replacement and reopens
+/// again. Elsewhere, replacement is not detected.
 pub struct AsyncFactStreamWriter {
-    /// Shared with the blocking task that does each locked write.
+    /// Shared with the blocking task that does each locked write. The task
+    /// may replace it with a reopened file, which it hands back.
     file: Arc<std::fs::File>,
+    path: Arc<Path>,
     lock_timeout: Duration,
 }
 
@@ -57,11 +71,12 @@ impl AsyncFactStreamWriter {
             .create(true)
             .read(true)
             .append(true)
-            .open(path)
+            .open(path.as_ref())
             .await?;
 
         Ok(Self {
             file: Arc::new(file.into_std().await),
+            path: Arc::from(path.as_ref()),
             lock_timeout: timeout,
         })
     }
@@ -112,14 +127,26 @@ impl AsyncFactStreamWriter {
     }
 
     /// Run [`common::append_locked`] on the blocking thread pool. The task
-    /// owns a handle to the file and the buffer, so it runs to completion
-    /// (and releases the lock) even if this future is dropped.
+    /// owns a handle to the file, the path and the buffer, so it runs to
+    /// completion (and releases the lock) even if this future is dropped.
+    ///
+    /// The task hands back its handle, which is a reopened file if the
+    /// stream was replaced, and the writer keeps it. Writes take `&mut
+    /// self`, so no two run through one writer at once; a task left running
+    /// by a dropped future only has its own clone of the old handle, and
+    /// checks the path under the lock like any other writer.
     async fn append_locked(&mut self, buffer: Vec<u8>) -> Result<StreamPosition, WriteError> {
-        let file = Arc::clone(&self.file);
+        let mut file = Arc::clone(&self.file);
+        let path = Arc::clone(&self.path);
         let timeout = self.lock_timeout;
-        tokio::task::spawn_blocking(move || common::append_locked(&file, timeout, buffer))
-            .await
-            .map_err(|e| WriteError::Io(io::Error::other(e)))?
+        let (file, end) = tokio::task::spawn_blocking(move || {
+            let end = common::append_locked(&mut file, &path, timeout, buffer);
+            (file, end)
+        })
+        .await
+        .map_err(|e| WriteError::Io(io::Error::other(e)))?;
+        self.file = file;
+        end
     }
 }
 
@@ -226,8 +253,16 @@ impl LineCursor {
 /// [`position`](Self::position) always stays on a line boundary. On
 /// Windows, writers' `LockFileEx` locks are mandatory, so a read can block
 /// or fail while a write is in progress.
+///
+/// # Replaced streams
+///
+/// The same as [`FactStreamReader`](crate::FactStreamReader#replaced-streams):
+/// the reader keeps reading the file it opened, even after a rewrite
+/// renames a new file over its path. Call
+/// [`is_replaced`](Self::is_replaced) to detect that and reopen.
 pub struct AsyncFactStreamReader<E, V, S> {
     cursor: LineCursor,
+    path: PathBuf,
     _phantom: std::marker::PhantomData<(E, V, S)>,
 }
 
@@ -250,8 +285,10 @@ impl<E, V, S> AsyncFactStreamReader<E, V, S> {
     /// [`ReadError::InvalidPosition`] if `at` is past the end of the file or
     /// is not at the start of a line.
     pub async fn open_at(path: impl AsRef<Path>, at: StreamPosition) -> Result<Self, ReadError> {
+        let path = path.as_ref().to_path_buf();
         Ok(Self {
-            cursor: LineCursor::open_at(File::open(path).await?, at).await?,
+            cursor: LineCursor::open_at(File::open(&path).await?, at).await?,
+            path,
             _phantom: std::marker::PhantomData,
         })
     }
@@ -263,6 +300,23 @@ impl<E, V, S> AsyncFactStreamReader<E, V, S> {
     /// file ends in an unterminated line.
     pub fn position(&self) -> StreamPosition {
         self.cursor.position()
+    }
+
+    /// Whether the file this reader has open is no longer the file at the
+    /// path it was opened with: the stream was replaced or deleted.
+    ///
+    /// The async twin of
+    /// [`FactStreamReader::is_replaced`](crate::FactStreamReader::is_replaced),
+    /// with the same semantics.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error reading the metadata of the open file or the path,
+    /// other than the path being missing.
+    pub async fn is_replaced(&self) -> io::Result<bool> {
+        let open = self.cursor.reader.get_ref().metadata().await?;
+        let at_path = tokio::fs::metadata(&self.path).await;
+        Ok(common::Identity::of(&open, at_path)? != common::Identity::Same)
     }
 
     /// Read the next fact, or `None` if no complete line is available yet.

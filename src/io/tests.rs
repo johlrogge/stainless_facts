@@ -801,6 +801,211 @@ fn sync_write_after_torn_tail_keeps_the_new_batch_intact() {
     );
 }
 
+// ============================================================================
+// A stream replaced by rename (or deleted) under an open writer or reader
+// ============================================================================
+
+/// The encoded lines of `facts`, as a writer appends them.
+fn lines_of(facts: &[TestFact]) -> Vec<u8> {
+    facts
+        .iter()
+        .flat_map(|f| format!("{}\n", f.to_line().unwrap()).into_bytes())
+        .collect()
+}
+
+/// Replace `path` the way a rewriter does: write `facts` to a temporary
+/// file next to it and rename that over `path`.
+fn replace_by_rename(path: &std::path::Path, facts: &[TestFact]) {
+    let tmp = path.with_extension("rewrite.tmp");
+    std::fs::write(&tmp, lines_of(facts)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+/// Everything readable through `old`, a handle opened before a replace.
+fn contents_of(mut old: std::fs::File) -> Vec<u8> {
+    use std::io::{Read as _, Seek as _};
+    let mut bytes = Vec::new();
+    old.seek(std::io::SeekFrom::Start(0)).unwrap();
+    old.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+fn stream_in_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("facts.stream");
+    (dir, path)
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_writer_opened_before_a_rename_replace_appends_to_the_new_file() {
+    let (_dir, path) = stream_in_dir();
+    let mut writer = FactStreamWriter::open(&path).unwrap();
+    writer.write_batch(&[numbered(1)]).unwrap();
+    let old = std::fs::File::open(&path).unwrap();
+
+    replace_by_rename(&path, &[numbered(2)]);
+    let position = writer.write_batch(&[numbered(3)]).unwrap();
+
+    assert_eq!(
+        read_all_at(&path, StreamPosition::START),
+        vec![numbered(2), numbered(3)]
+    );
+    assert_eq!(position, file_len(&path));
+    // The unlinked old file did not receive the batch.
+    assert_eq!(contents_of(old), lines_of(&[numbered(1)]));
+
+    // Later writes keep going to the new file.
+    writer.write_batch(&[numbered(4)]).unwrap();
+    assert_eq!(
+        read_all_at(&path, StreamPosition::START),
+        vec![numbered(2), numbered(3), numbered(4)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_writer_on_a_deleted_stream_is_replaced_and_does_not_recreate_it() {
+    let (_dir, path) = stream_in_dir();
+    let mut writer = FactStreamWriter::open(&path).unwrap();
+    writer.write_batch(&[numbered(1)]).unwrap();
+
+    std::fs::remove_file(&path).unwrap();
+    let result = writer.write_batch(&[numbered(2)]);
+    assert!(
+        matches!(result, Err(WriteError::Replaced)),
+        "expected Replaced, got {result:?}"
+    );
+    assert!(!path.exists());
+
+    // Once the stream is back, the same writer appends to it.
+    std::fs::write(&path, lines_of(&[numbered(5)])).unwrap();
+    writer.write_batch(&[numbered(6)]).unwrap();
+    assert_eq!(
+        read_all_at(&path, StreamPosition::START),
+        vec![numbered(5), numbered(6)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_end_position_after_a_rename_replace_is_the_new_files_end() {
+    let (_dir, path) = stream_in_dir();
+    let mut writer = FactStreamWriter::open(&path).unwrap();
+    writer
+        .write_batch(&[numbered(1), numbered(2), numbered(3)])
+        .unwrap();
+
+    replace_by_rename(&path, &[numbered(4)]);
+    assert_eq!(writer.end_position().unwrap(), file_len(&path));
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_reader_is_replaced_only_after_a_rename_replace() {
+    let (_dir, path) = stream_in_dir();
+    FactStreamWriter::open(&path)
+        .unwrap()
+        .write_batch(&[numbered(1)])
+        .unwrap();
+    let mut reader = FactStreamReader::<String, TestValue, String>::open(&path).unwrap();
+    assert!(!reader.is_replaced().unwrap());
+
+    // Appends do not replace the stream.
+    FactStreamWriter::open(&path)
+        .unwrap()
+        .write_batch(&[numbered(2)])
+        .unwrap();
+    assert_eq!(reader.by_ref().count(), 2);
+    assert!(!reader.is_replaced().unwrap());
+
+    replace_by_rename(&path, &[numbered(3)]);
+    assert!(reader.is_replaced().unwrap());
+    // A reader reopened on the path is not.
+    let reopened = FactStreamReader::<String, TestValue, String>::open(&path).unwrap();
+    assert!(!reopened.is_replaced().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_reader_of_a_deleted_stream_is_replaced() {
+    let (_dir, path) = stream_in_dir();
+    std::fs::write(&path, lines_of(&[numbered(1)])).unwrap();
+    let reader = FactStreamReader::<String, TestValue, String>::open(&path).unwrap();
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(reader.is_replaced().unwrap());
+}
+
+#[cfg(feature = "tokio")]
+#[cfg(unix)]
+#[tokio::test]
+async fn async_writer_opened_before_a_rename_replace_appends_to_the_new_file() {
+    let (_dir, path) = stream_in_dir();
+    let mut writer = AsyncFactStreamWriter::open(&path).await.unwrap();
+    writer.write_batch(&[numbered(1)]).await.unwrap();
+    let old = std::fs::File::open(&path).unwrap();
+
+    replace_by_rename(&path, &[numbered(2)]);
+    let position = writer.write_batch(&[numbered(3)]).await.unwrap();
+
+    assert_eq!(
+        async_read_all_at(&path, StreamPosition::START).await,
+        vec![numbered(2), numbered(3)]
+    );
+    assert_eq!(position, file_len(&path));
+    assert_eq!(contents_of(old), lines_of(&[numbered(1)]));
+
+    // The reopened handle is kept for later writes.
+    writer.write_batch(&[numbered(4)]).await.unwrap();
+    assert_eq!(
+        async_read_all_at(&path, StreamPosition::START).await,
+        vec![numbered(2), numbered(3), numbered(4)]
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[cfg(unix)]
+#[tokio::test]
+async fn async_writer_on_a_deleted_stream_is_replaced_and_does_not_recreate_it() {
+    let (_dir, path) = stream_in_dir();
+    let mut writer = AsyncFactStreamWriter::open(&path).await.unwrap();
+    writer.write_batch(&[numbered(1)]).await.unwrap();
+
+    std::fs::remove_file(&path).unwrap();
+    let result = writer.write_batch(&[numbered(2)]).await;
+    assert!(
+        matches!(result, Err(WriteError::Replaced)),
+        "expected Replaced, got {result:?}"
+    );
+    assert!(!path.exists());
+
+    std::fs::write(&path, lines_of(&[numbered(5)])).unwrap();
+    writer.write_batch(&[numbered(6)]).await.unwrap();
+    assert_eq!(
+        async_read_all_at(&path, StreamPosition::START).await,
+        vec![numbered(5), numbered(6)]
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[cfg(unix)]
+#[tokio::test]
+async fn async_reader_is_replaced_only_after_a_rename_replace() {
+    let (_dir, path) = stream_in_dir();
+    std::fs::write(&path, lines_of(&[numbered(1)])).unwrap();
+    let reader = AsyncFactStreamReader::<String, TestValue, String>::open(&path)
+        .await
+        .unwrap();
+    assert!(!reader.is_replaced().await.unwrap());
+
+    replace_by_rename(&path, &[numbered(2)]);
+    assert!(reader.is_replaced().await.unwrap());
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(reader.is_replaced().await.unwrap());
+}
+
 #[cfg(feature = "tokio")]
 async fn async_outcomes(path: &std::path::Path) -> Vec<Option<TestFact>> {
     let mut reader = AsyncFactStreamReader::<String, TestValue, String>::open(path)
