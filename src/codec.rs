@@ -122,7 +122,13 @@ struct Head<E>(E, IgnoredAny, IgnoredAny, IgnoredAny, IgnoredAny);
 /// # Ok::<(), serde_json::Error>(())
 /// ```
 pub fn peek_entity<E: DeserializeOwned>(line: &str) -> Result<E, serde_json::Error> {
-    let Head(entity, ..) = serde_json::from_slice::<Head<E>>(line.as_bytes().trim_ascii())?;
+    peek_entity_bytes(line.as_bytes())
+}
+
+/// [`peek_entity`] on a line given as raw bytes, ignoring surrounding ASCII
+/// whitespace (so a trailing `"\n"` or `"\r\n"` may be included).
+pub(crate) fn peek_entity_bytes<E: DeserializeOwned>(bytes: &[u8]) -> Result<E, serde_json::Error> {
+    let Head(entity, ..) = serde_json::from_slice::<Head<E>>(bytes.trim_ascii())?;
     Ok(entity)
 }
 
@@ -256,6 +262,16 @@ mod tests {
         ] {
             assert!(peek_entity::<String>(bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn peek_entity_bytes_reads_a_raw_line_with_its_terminator() {
+        let line =
+            b"[\"t1\",{\"t\":\"Rating\",\"v\":5},\"2024-01-15T10:00:00Z\",\"bob\",\"Assert\"]\r\n";
+        assert_eq!(peek_entity_bytes::<String>(line).unwrap(), "t1");
+        assert!(peek_entity_bytes::<String>(b"\xff\xfe\n").is_err());
+        assert!(peek_entity_bytes::<String>(b"[\"t1\"]\n").is_err());
+        assert!(peek_entity_bytes::<String>(b"\n").is_err());
     }
 
     #[test]

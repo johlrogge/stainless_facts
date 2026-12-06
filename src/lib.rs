@@ -37,7 +37,9 @@ pub mod store;
 
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
-pub use io::{read_lines_at, FactStreamReader, FactStreamWriter, ReadError, WriteError};
+pub use io::{
+    read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter, ReadError, WriteError,
+};
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
 pub use store::{FactIterator, FactStore, StoreError};

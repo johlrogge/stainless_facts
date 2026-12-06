@@ -6,7 +6,7 @@ mod common;
 
 // Sync I/O - available whenever this module is (io feature)
 mod sync;
-pub use sync::{read_lines_at, FactStreamReader, FactStreamWriter};
+pub use sync::{read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter};
 
 // Async I/O - only with tokio feature
 #[cfg(feature = "tokio")]
@@ -63,7 +63,9 @@ pub enum WriteError {
 /// A [`Deserialization`](Self::Deserialization) error is per line: the
 /// readers skip the line and can continue past it. An [`Io`](Self::Io)
 /// error is not. [`InvalidPosition`](Self::InvalidPosition) is reported
-/// when opening at a position that cannot belong to the stream.
+/// when opening at a position that cannot belong to the stream, and per
+/// item by [`read_facts_at`] for a position that is not the start of a
+/// complete fact line.
 ///
 /// New variants may be added in minor releases, so a `match` needs a
 /// wildcard arm.

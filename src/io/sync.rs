@@ -156,6 +156,17 @@ impl LineCursor {
     /// available once the writer appends, so calling again later can
     /// return `Some`.
     fn next_line(&mut self) -> Option<io::Result<&[u8]>> {
+        self.next_line_with_start()
+            .map(|line| line.map(|(_, line)| line))
+    }
+
+    /// Like [`next_line`](Self::next_line), also returning the offset of
+    /// the line's first byte.
+    ///
+    /// The start is correct when the line was accumulated over several
+    /// calls (a partial line completed later) and when blank lines were
+    /// skipped before it.
+    fn next_line_with_start(&mut self) -> Option<io::Result<(u64, &[u8])>> {
         if self.buf.last() == Some(&b'\n') {
             // Consumed by the previous call.
             self.buf.clear();
@@ -171,7 +182,8 @@ impl LineCursor {
                         self.buf.clear();
                         continue;
                     }
-                    return Some(Ok(&self.buf));
+                    let start = self.pos - self.buf.len() as u64;
+                    return Some(Ok((start, &self.buf)));
                 }
             }
         }
@@ -296,4 +308,195 @@ pub fn read_lines_at(
         }
     }
     Ok((lines, cursor.position()))
+}
+
+/// Read the facts that start at `positions`, in the order given.
+///
+/// This is random access into a fact stream, for positions recorded
+/// earlier (for example by an index). Positions may be in any order and
+/// may repeat; the result has one item per position, in the same order.
+///
+/// Each position is checked on its own, and a bad one does not stop the
+/// others from being read. An item is
+/// [`ReadError::InvalidPosition`] if its position is not the start of a
+/// complete, non-blank line: it is past the end of the file or exactly at
+/// it, in the middle of a line, at a blank (whitespace-only) line, or at a
+/// trailing line without `'\n'` (which may still be being written). An
+/// item is [`ReadError::Deserialization`] if its line does not decode.
+///
+/// The file is opened once. No lock is taken.
+///
+/// # Errors
+///
+/// The outer `Err` is [`ReadError::Io`]: the file could not be opened, or
+/// an I/O error occurred while reading it.
+// The nested result is the point: outer for the file, inner per position.
+#[allow(clippy::type_complexity)]
+pub fn read_facts_at<E, V, S>(
+    path: impl AsRef<Path>,
+    positions: &[StreamPosition],
+) -> Result<Vec<Result<Fact<E, V, S>, ReadError>>, ReadError>
+where
+    E: DeserializeOwned,
+    V: DeserializeOwned,
+    S: DeserializeOwned,
+{
+    let mut reader = BufReader::new(File::open(path)?);
+    lines_at(&mut reader, positions, |line| {
+        Fact::decode_bytes(line).map_err(ReadError::Deserialization)
+    })
+}
+
+/// Call `f` on the line starting at each of `positions`, in order.
+///
+/// `f` receives the complete line, including its `'\n'`. A position that
+/// is not the start of a complete, non-blank line yields
+/// [`ReadError::InvalidPosition`] without calling `f`; see
+/// [`read_facts_at`]. The outer `Err` is an I/O error.
+pub(crate) fn lines_at<R, T>(
+    reader: &mut R,
+    positions: &[StreamPosition],
+    mut f: impl FnMut(&[u8]) -> Result<T, ReadError>,
+) -> Result<Vec<Result<T, ReadError>>, ReadError>
+where
+    R: BufRead + Seek,
+{
+    let mut buf = Vec::new();
+    let mut items = Vec::with_capacity(positions.len());
+    for &at in positions {
+        items.push(if read_line_at(reader, at, &mut buf)? {
+            f(&buf)
+        } else {
+            Err(ReadError::InvalidPosition(at))
+        });
+    }
+    Ok(items)
+}
+
+/// Read the line starting at `at` into `buf`. Returns whether `at` is the
+/// start of a complete (newline-terminated), non-blank line.
+fn read_line_at<R: BufRead + Seek>(
+    reader: &mut R,
+    at: StreamPosition,
+    buf: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let offset = at.offset();
+    // No file can be this long, and seeking there may fail outright.
+    if offset > i64::MAX as u64 {
+        return Ok(false);
+    }
+    buf.clear();
+    if offset == 0 {
+        reader.seek(SeekFrom::Start(0))?;
+    } else {
+        // `at` is a boundary iff the byte before it is a '\n'. Past the end
+        // of the file this reads nothing; in the middle of a line it reads
+        // the rest of that line.
+        reader.seek(SeekFrom::Start(offset - 1))?;
+        reader.read_until(b'\n', buf)?;
+        if buf.as_slice() != b"\n" {
+            return Ok(false);
+        }
+        buf.clear();
+    }
+    reader.read_until(b'\n', buf)?;
+    Ok(buf.last() == Some(&b'\n') && !buf.trim_ascii().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use tempfile::NamedTempFile;
+
+    fn append(path: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    fn cursor_at(path: &Path, at: u64) -> LineCursor {
+        LineCursor::open_at(File::open(path).unwrap(), StreamPosition::from_offset(at)).unwrap()
+    }
+
+    /// Every (start, line) the cursor yields until it returns `None`.
+    fn drain(cursor: &mut LineCursor) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some(item) = cursor.next_line_with_start() {
+            let (start, line) = item.unwrap();
+            out.push((start, line.to_vec()));
+        }
+        out
+    }
+
+    #[test]
+    fn next_line_with_start_skips_blank_and_crlf_lines_with_correct_starts() {
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        // offsets: "a\n" 0..2, "\n" 2..3, " \t\r\n" 3..7, "bb\r\n" 7..11,
+        // "\r\n" 11..13, "c\n" 13..15
+        append(path, b"a\n\n \t\r\nbb\r\n\r\nc\n");
+
+        let mut cursor = cursor_at(path, 0);
+        assert_eq!(
+            drain(&mut cursor),
+            vec![
+                (0, b"a\n".to_vec()),
+                (7, b"bb\r\n".to_vec()),
+                (13, b"c\n".to_vec()),
+            ]
+        );
+        assert_eq!(cursor.position(), StreamPosition::from_offset(15));
+
+        // Opened mid-stream, starts are still absolute.
+        let mut cursor = cursor_at(path, 3);
+        assert_eq!(
+            drain(&mut cursor),
+            vec![(7, b"bb\r\n".to_vec()), (13, b"c\n".to_vec())]
+        );
+    }
+
+    #[test]
+    fn next_line_with_start_of_a_partial_line_completed_later() {
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        append(path, b"first\n\n");
+
+        let mut cursor = cursor_at(path, 0);
+        assert_eq!(drain(&mut cursor), vec![(0, b"first\n".to_vec())]);
+
+        // A partial line arrives in pieces; nothing is yielded until '\n'.
+        append(path, b"sec");
+        assert!(cursor.next_line_with_start().is_none());
+        append(path, b"ond");
+        assert!(cursor.next_line_with_start().is_none());
+        assert_eq!(cursor.position(), StreamPosition::from_offset(7));
+
+        append(path, b"\n\nthird\n");
+        assert_eq!(
+            drain(&mut cursor),
+            vec![(7, b"second\n".to_vec()), (15, b"third\n".to_vec())]
+        );
+        assert_eq!(cursor.position(), StreamPosition::from_offset(21));
+    }
+
+    #[test]
+    fn next_line_matches_next_line_with_start() {
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        append(path, b"a\n\nbb\r\n  \nc\npartial");
+
+        let mut with_start = cursor_at(path, 0);
+        let mut plain = cursor_at(path, 0);
+        loop {
+            let a = with_start
+                .next_line_with_start()
+                .map(|r| r.unwrap().1.to_vec());
+            let b = plain.next_line().map(|r| r.unwrap().to_vec());
+            assert_eq!(a, b);
+            assert_eq!(with_start.position(), plain.position());
+            if a.is_none() {
+                break;
+            }
+        }
+    }
 }

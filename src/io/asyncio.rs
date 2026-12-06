@@ -172,6 +172,14 @@ impl LineCursor {
     /// The next complete, non-blank line, including its `'\n'`, or `None`
     /// if no complete line is available yet.
     async fn next_line(&mut self) -> Option<io::Result<&[u8]>> {
+        self.next_line_with_start()
+            .await
+            .map(|line| line.map(|(_, line)| line))
+    }
+
+    /// Like [`next_line`](Self::next_line), also returning the offset of
+    /// the line's first byte. Cancel-safe, like `next_line`.
+    async fn next_line_with_start(&mut self) -> Option<io::Result<(u64, &[u8])>> {
         if self.buf.last() == Some(&b'\n') {
             // Consumed by the previous call.
             self.buf.clear();
@@ -187,7 +195,8 @@ impl LineCursor {
                         self.buf.clear();
                         continue;
                     }
-                    return Some(Ok(&self.buf));
+                    let start = self.pos - self.buf.len() as u64;
+                    return Some(Ok((start, &self.buf)));
                 }
             }
         }
@@ -298,4 +307,41 @@ pub async fn read_lines_at(
         }
     }
     Ok((lines, cursor.position()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn append(path: &Path, bytes: &[u8]) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn next_line_with_start_skips_blank_lines_and_tracks_partial_lines() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let path = temp.path();
+        // "a\n" 0..2, "\n" 2..3, "bb\r\n" 3..7, then a partial "c".
+        append(path, b"a\n\nbb\r\nc");
+
+        let mut cursor =
+            LineCursor::open_at(File::open(path).await.unwrap(), StreamPosition::START)
+                .await
+                .unwrap();
+        let (start, line) = cursor.next_line_with_start().await.unwrap().unwrap();
+        assert_eq!((start, line), (0, &b"a\n"[..]));
+        let (start, line) = cursor.next_line_with_start().await.unwrap().unwrap();
+        assert_eq!((start, line), (3, &b"bb\r\n"[..]));
+        assert!(cursor.next_line_with_start().await.is_none());
+
+        append(path, b"c\n\nd\n");
+        let (start, line) = cursor.next_line_with_start().await.unwrap().unwrap();
+        assert_eq!((start, line), (7, &b"cc\n"[..]));
+        let (start, line) = cursor.next_line_with_start().await.unwrap().unwrap();
+        assert_eq!((start, line), (11, &b"d\n"[..]));
+        assert!(cursor.next_line_with_start().await.is_none());
+        assert_eq!(cursor.position(), StreamPosition::from_offset(13));
+    }
 }
