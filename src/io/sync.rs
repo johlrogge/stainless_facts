@@ -37,6 +37,16 @@ use std::time::Duration;
 /// with [`WriteError::Replaced`] and writes nothing, and a later write
 /// appends once a stream file is back at the path.
 ///
+/// The check is only half of the protocol. A rewriter must take the
+/// stream's exclusive lock, check that its open file is still the file at
+/// the path, and keep the lock until after the rename; otherwise a write
+/// can land on the unlinked file. (A writer that took the old file's lock
+/// and checked the path just before the rename would append to the old
+/// file once the rename is done.)
+///
+/// The lock timeout bounds the whole write, including any reopens: a write
+/// waits at most that long in total for locks.
+///
 /// On other platforms, replacement is not detected: replace a stream only
 /// while no writer has it open.
 pub struct FactStreamWriter {
@@ -313,7 +323,7 @@ impl<E, V, S> FactStreamReader<E, V, S> {
     /// other than the path being missing.
     pub fn is_replaced(&self) -> io::Result<bool> {
         let file = self.cursor.reader.get_ref();
-        Ok(common::Identity::check(file, &self.path)? != common::Identity::Same)
+        Ok(!common::same_file(file, &self.path)?)
     }
 }
 

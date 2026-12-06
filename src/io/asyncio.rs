@@ -66,11 +66,9 @@ impl AsyncFactStreamWriter {
         path: impl AsRef<Path>,
         timeout: Duration,
     ) -> Result<Self, WriteError> {
-        // Read access lets a writer check for a torn tail before appending.
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
+        // The same options as the sync writer and the reopen of a replaced
+        // stream; read access lets a writer check for a torn tail.
+        let file = tokio::fs::OpenOptions::from(common::append_options(true))
             .open(path.as_ref())
             .await?;
 

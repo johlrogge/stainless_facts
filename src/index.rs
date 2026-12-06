@@ -623,10 +623,13 @@ where
     /// `<sidecar>.tmp.<process id>.<sequence>`, flushed to disk, and renamed
     /// over `sidecar`, so a reader sees either the old sidecar or the new
     /// one, and a crash leaves at worst a stray temporary file, which is
-    /// ignored. The sequence number is unique within the process, so saves
-    /// from several threads or processes do not share a temporary file; no
-    /// lock is taken, and the last rename wins. The directory is not
-    /// flushed. On Unix, an existing sidecar's permission bits are kept.
+    /// ignored. The temporary file is created exclusively, and a name that
+    /// is already taken (such as a stray from a crashed process whose id was
+    /// reused) is skipped for the next sequence number, so saves from
+    /// several threads or processes never share a temporary file and an
+    /// existing file is never truncated or removed. No lock is taken, and
+    /// the last rename wins. The directory is not flushed. On Unix, an
+    /// existing sidecar's permission bits are kept.
     ///
     /// # Errors
     ///

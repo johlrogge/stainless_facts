@@ -34,9 +34,9 @@ use thiserror::Error;
 /// the async writer, with the `tokio` feature).
 ///
 /// [`Serialization`](Self::Serialization),
-/// [`AlreadyLocked`](Self::AlreadyLocked) and
-/// [`LockTimeout`](Self::LockTimeout) are reported before anything is
-/// written. After an [`Io`](Self::Io) error from a write, the batch may
+/// [`AlreadyLocked`](Self::AlreadyLocked),
+/// [`LockTimeout`](Self::LockTimeout) and [`Replaced`](Self::Replaced) are
+/// reported before anything is written. After an [`Io`](Self::Io) error from a write, the batch may
 /// have been written in part or in full.
 ///
 /// New variants may be added in minor releases, so a `match` needs a
@@ -72,9 +72,16 @@ pub enum WriteError {
     /// recreated, since recreating a deleted stream silently would be
     /// surprising.
     ///
+    /// This protects writers only if the rewriter follows the same
+    /// protocol: a rewriter must take the stream's exclusive lock, check
+    /// that its open file is still the file at the path, and keep the lock
+    /// until after the rename; otherwise a write can land on the unlinked
+    /// file.
+    ///
     /// Nothing was written. The writer stays usable: a later write checks
     /// the path again, and appends once a stream file is back at the path.
-    /// Only reported on Unix; elsewhere replacement is not detected.
+    /// Replacement by rename is detected only on Unix; a missing path is
+    /// reported on every platform.
     #[error("The stream file was deleted or replaced and could not be reopened")]
     Replaced,
 }

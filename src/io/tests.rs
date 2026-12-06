@@ -902,6 +902,73 @@ fn sync_end_position_after_a_rename_replace_is_the_new_files_end() {
 
 #[cfg(unix)]
 #[test]
+fn sync_write_to_a_replacement_with_a_torn_tail_repairs_it() {
+    let (_dir, path) = stream_in_dir();
+    let mut writer = FactStreamWriter::open(&path).unwrap();
+    writer.write_batch(&[numbered(1)]).unwrap();
+
+    // The replacement ends in half a line.
+    let tmp = path.with_extension("rewrite.tmp");
+    let mut bytes = lines_of(&[numbered(2)]);
+    bytes.extend_from_slice(br#"{"e":"torn"#);
+    std::fs::write(&tmp, bytes).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
+
+    let batch = vec![numbered(3), numbered(4)];
+    let position = writer.write_batch(&batch).unwrap();
+
+    assert_eq!(position, file_len(&path));
+    assert_eq!(
+        sync_outcomes(&path),
+        vec![
+            Some(numbered(2)),
+            None,
+            Some(batch[0].clone()),
+            Some(batch[1].clone())
+        ]
+    );
+}
+
+/// The lock timeout bounds the whole write, not each attempt: a write that
+/// waits for the old file's lock, reopens the replacement and then waits
+/// for its lock fails after about one timeout in total.
+#[cfg(unix)]
+#[test]
+fn sync_write_across_a_reopen_waits_at_most_one_lock_timeout() {
+    let (_dir, path) = stream_in_dir();
+    let timeout = std::time::Duration::from_millis(1000);
+    let mut writer = FactStreamWriter::open_with_timeout(&path, timeout).unwrap();
+    writer.write_batch(&[numbered(1)]).unwrap();
+
+    let holder_old = external_lock(&path);
+    replace_by_rename(&path, &[numbered(2)]);
+    let holder_new = external_lock(&path);
+
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            FileExt::unlock(&holder_old).unwrap();
+        });
+        writer.write_batch(&[numbered(3)])
+    });
+    let waited = started.elapsed();
+
+    assert!(
+        matches!(result, Err(WriteError::LockTimeout(t)) if t == timeout),
+        "expected LockTimeout, got {result:?}"
+    );
+    assert!(waited >= timeout, "gave up early, after {waited:?}");
+    assert!(
+        waited < timeout + std::time::Duration::from_millis(400),
+        "waited {waited:?}, more than one lock timeout"
+    );
+    FileExt::unlock(&holder_new).unwrap();
+    assert_eq!(read_all_at(&path, StreamPosition::START), vec![numbered(2)]);
+}
+
+#[cfg(unix)]
+#[test]
 fn sync_reader_is_replaced_only_after_a_rename_replace() {
     let (_dir, path) = stream_in_dir();
     FactStreamWriter::open(&path)
@@ -986,6 +1053,47 @@ async fn async_writer_on_a_deleted_stream_is_replaced_and_does_not_recreate_it()
         async_read_all_at(&path, StreamPosition::START).await,
         vec![numbered(5), numbered(6)]
     );
+}
+
+/// A write cancelled while waiting for the old file's lock still runs to
+/// completion after a rename-replace, and lands in the new file; so does
+/// the next write, though the writer never got the reopened handle back.
+#[cfg(feature = "tokio")]
+#[cfg(unix)]
+#[tokio::test]
+async fn async_write_cancelled_across_a_reopen_lands_in_the_new_file() {
+    let (_dir, path) = stream_in_dir();
+    let mut writer =
+        AsyncFactStreamWriter::open_with_timeout(&path, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    writer.write_batch(&[numbered(1)]).await.unwrap();
+    let old = std::fs::File::open(&path).unwrap();
+    let holder = external_lock(&path);
+
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        writer.write_batch(&[numbered(3)]),
+    )
+    .await;
+    assert!(cancelled.is_err(), "expected the write to still be waiting");
+
+    replace_by_rename(&path, &[numbered(2)]);
+    FileExt::unlock(&holder).unwrap();
+    writer.write_batch(&[numbered(4)]).await.unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut written = loop {
+        let written = async_read_all_at(&path, StreamPosition::START).await;
+        if written.len() >= 3 || std::time::Instant::now() >= deadline {
+            break written;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(written[0], numbered(2));
+    written.sort_by_key(|f| f.entity().clone());
+    assert_eq!(written, vec![numbered(2), numbered(3), numbered(4)]);
+    assert_eq!(contents_of(old), lines_of(&[numbered(1)]));
 }
 
 #[cfg(feature = "tokio")]
