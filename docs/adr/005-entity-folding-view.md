@@ -19,7 +19,7 @@ Proposed, 2026-12-07. Decisions F1 to F5 and the ADR-001 bindings (Decision 2) w
 
 6. **Prune (F4, F5).** A prune that pins the absorb attribute (`RefPolicy::pins`) leaves the folded view unchanged, because ADR-004 keeps live values, F/L stamps, sources and relative order. Without the pin, a prune can drop a target and break a fold, and that is documented. v1 has no "follows" cascade. As with ADR-004, history-dependent aggregates see the F/L reduction after a fold or un-fold. For an entity that is not folded, `FoldingAggregates` passes facts straight through and gives exactly the same result as `aggregate_facts_into_with`.
 
-7. **Placement and API.** The code lives in a core module, `src/fold.rs`, with no I/O, so it builds for wasm.
+7. **Placement and API.** The code lives in a core module, `src/folding.rs` (`stainless_facts::folding`), with no I/O, so it builds for wasm.
    - `Folding` keeps a per-entity ledger (a `LiveSet` over the whole `Attr<V>`) and a fold-local clock. From those it derives heads, members and claims, and it computes views on read. It offers `status`, `head`, `members`, `view`, `claims`, `observe` and `take_touched`.
    - `FoldingAggregates` keeps a `HashMap<head, A>` over a `Folding`. A head that has members is rebuilt lazily by replaying the members' live F/L lines in `(at, ord)` order.
    - The ledger is extracted from prune's private per-entity core and shared between prune and fold. A `pub(crate) LiveSet::assert_stamped` lets the global ordinal serve as `Stamp::seq`, so stamps compare across entities. The public `LiveSet` API is unchanged.

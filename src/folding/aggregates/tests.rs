@@ -1,6 +1,6 @@
 use super::super::tests::{t, view_policy, Id, Kind, Val, A, B, C};
 use super::*;
-use crate::fold::AttrKey;
+use crate::folding::AttrKey;
 use crate::{LiveSet, Operation, UnknownAttribute};
 use chrono::{DateTime, Utc};
 
@@ -261,6 +261,99 @@ fn a_backdated_assert_on_the_head_agrees_with_the_view() {
         (folded.first.at, folded.last.at)
     );
     assert_eq!(tag.first.at, t(1));
+}
+
+/// Apply `facts` to `fa` and return how many times `init` ran: once per
+/// rebuild (or new entity).
+fn inits(fa: &mut FA<Set>, facts: impl IntoIterator<Item = Fact<Id, Val, u8>>) -> usize {
+    let mut calls = 0;
+    fa.apply_facts(facts, |key| {
+        calls += 1;
+        set(key)
+    });
+    calls
+}
+
+/// The head's values, in order, as its view has them: every attribute,
+/// sorted by `first`.
+fn view_order(fa: &FA<Set>, head: Id) -> Vec<Attr<Val>> {
+    let view = fa.folding().view(&head).expect("a live head");
+    let attrs = view.attrs();
+    let mut lives: Vec<_> = attrs.iter().flat_map(|attr| attr.union()).collect();
+    lives.sort_by_key(|live| live.first);
+    lives.into_iter().map(|live| live.value.clone()).collect()
+}
+
+fn folded_with(facts: impl IntoIterator<Item = Fact<Id, Val, u8>>) -> FA<Set> {
+    let mut fa = FA::new(view_policy());
+    fa.apply_facts(facts, set);
+    fa
+}
+
+#[test]
+fn a_drop_fact_on_a_member_is_skipped() {
+    let mut fa = folded_with([put(B, Val::Secret(2), 1), put(A, Val::Absorbs(B), 2)]);
+    let before = fa.get(&A).expect("head").clone();
+    assert_eq!(inits(&mut fa, [put(B, Val::Secret(3), 3)]), 0);
+    assert_eq!(inits(&mut fa, [unput(B, Val::Secret(2))]), 0);
+    assert_eq!(fa.get(&A), Some(&before));
+    assert_eq!(values(fa.get(&A).expect("head")), view_order(&fa, A));
+}
+
+#[test]
+fn a_merge_retract_of_a_value_no_other_member_holds_passes_through() {
+    let mut fa = folded_with([
+        put(B, Val::Tag(1), 1),
+        put(B, Val::Tag(2), 1),
+        put(A, Val::Absorbs(B), 2),
+    ]);
+    assert_eq!(inits(&mut fa, [unput(B, Val::Tag(1))]), 0);
+    assert_eq!(
+        values(fa.get(&A).expect("head")),
+        known_values(&[Val::Tag(2), Val::Absorbs(B)])
+    );
+    assert_eq!(values(fa.get(&A).expect("head")), view_order(&fa, A));
+
+    // Held by another member too: its `first` may move, so a rebuild.
+    let mut fa = folded_with([
+        put(B, Val::Tag(1), 1),
+        put(A, Val::Tag(1), 2),
+        put(A, Val::Absorbs(B), 3),
+    ]);
+    assert_eq!(inits(&mut fa, [unput(B, Val::Tag(1))]), 1);
+}
+
+#[test]
+fn a_keep_target_or_drop_fact_on_a_head_keeping_its_own_entries_passes_through() {
+    let mut fa = folded_with([
+        put(A, Val::File(1), 1),
+        put(B, Val::File(2), 1),
+        put(A, Val::Secret(1), 1),
+        put(A, Val::Absorbs(B), 2),
+    ]);
+    assert_eq!(inits(&mut fa, [put(A, Val::File(3), 3)]), 0);
+    assert_eq!(inits(&mut fa, [unput(A, Val::File(1))]), 0);
+    assert_eq!(inits(&mut fa, [put(A, Val::Secret(2), 3)]), 0);
+    assert_eq!(values(fa.get(&A).expect("head")), view_order(&fa, A));
+    assert!(!values(fa.get(&A).expect("head")).contains(&Attr::Known(Val::File(2))));
+
+    // Its last own file goes: the lineage's comes back, by a rebuild.
+    assert_eq!(inits(&mut fa, [unput(A, Val::File(3))]), 1);
+    assert!(values(fa.get(&A).expect("head")).contains(&Attr::Known(Val::File(2))));
+}
+
+#[test]
+fn a_keep_target_fact_on_a_member_is_skipped_while_the_head_has_its_own() {
+    let mut fa = folded_with([
+        put(A, Val::File(1), 1),
+        put(B, Val::File(2), 1),
+        put(A, Val::Absorbs(B), 2),
+    ]);
+    let before = fa.get(&A).expect("head").clone();
+    assert_eq!(inits(&mut fa, [put(B, Val::File(3), 3)]), 0);
+    assert_eq!(inits(&mut fa, [unput(B, Val::File(2))]), 0);
+    assert_eq!(fa.get(&A), Some(&before));
+    assert_eq!(values(fa.get(&A).expect("head")), view_order(&fa, A));
 }
 
 #[test]

@@ -35,8 +35,8 @@ pub use live::{Asserted, EarliestWins, LatestWins, Live, LiveSet, Retracted, Sta
 mod ledger;
 
 // Entity folding (ADR-005) - core, no feature needed
-pub mod fold;
-pub use fold::{
+pub mod folding;
+pub use folding::{
     retract_folded, AttrKey, AttrRule, Claim, EntityStatus, FoldKey, FoldPolicy, FoldedAttr,
     FoldedEntity, FoldedLive, Folding, FoldingAggregates, FoldingAggregatesCheckpoint,
     FoldingCheckpoint, Lineage, Origin, Projection,

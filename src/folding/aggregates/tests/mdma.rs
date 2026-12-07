@@ -2,7 +2,7 @@
 //! the old one, and un-absorbing restores both.
 
 use super::*;
-use crate::fold::{AttrRule, Lineage, Projection};
+use crate::folding::{AttrRule, Lineage, Projection};
 use crate::{aggregate_facts_into_with, LatestWins, RefKind, Union};
 
 /// A content hash, the track's entity id.

@@ -12,7 +12,7 @@ use std::fmt;
 use std::hash::Hash;
 
 /// One aggregate per head: your [`FactAggregator`] over folded entities.
-/// See the [module docs](crate::fold).
+/// See the [module docs](crate::folding).
 ///
 /// It keeps a [`Folding`] and a map from each live entity, head or not
 /// folded, to its aggregate. Feed it every fact in log order with
@@ -26,16 +26,32 @@ use std::hash::Hash;
 ///   through, Retracts and [`is_retired`](FactAggregator::is_retired)
 ///   included: exactly what `aggregate_facts_into_with` does. If no absorb
 ///   edge is ever asserted, the map is exactly that function's.
-/// - A head with members gets an Assert on any member passed through when
-///   the attribute's [`Lineage`] is [`Merge`](Lineage::Merge). The fact's
-///   entity is then the *origin*, the member it was written to; the map key
-///   (and the key `init` gets) is the head.
-/// - Anything else on a class with members (a Retract, an attribute under
-///   [`KeepTarget`](Lineage::KeepTarget) or [`Drop`](Lineage::Drop), or an
-///   Assert that would make the value's earliest stamp earlier) marks the
-///   head for a rebuild, and so does a change of the classes: an absorb
-///   edge asserted or retracted marks every head whose members changed,
-///   and the entities freed or absorbed.
+/// - A head with members gets a fact on one of its members passed through
+///   when the view changes exactly as the fact says. The fact's entity is
+///   then the *origin*, the member it was written to; the map key (and the
+///   key `init` gets) is the head. That is:
+///   - under [`Merge`](Lineage::Merge), an Assert that leaves the value's
+///     earliest stamp in the class where it was, and a Retract that
+///     cancels a value no other member holds;
+///   - under [`KeepTarget`](Lineage::KeepTarget) or [`Drop`](Lineage::Drop),
+///     a fact on the head while the head has its own live entries for the
+///     attribute, before and after it.
+///
+///   After a Retract passed through, an aggregate reporting
+///   [`is_retired`](FactAggregator::is_retired) is removed, as
+///   `aggregate_facts_into_with` does.
+/// - A fact the view does not read is skipped: under `Drop`, a fact on a
+///   member; under `KeepTarget`, a fact on a member while the head has its
+///   own live entries for the attribute.
+/// - Anything else on a class with members (for example a Retract of a
+///   value another member holds, the head's last own entry under
+///   `KeepTarget`, or an Assert that would make the value's earliest stamp
+///   earlier) marks the head for a rebuild, and so does a change of the
+///   classes: an absorb edge asserted or retracted marks every head whose
+///   members changed, and the entities freed or absorbed.
+///
+/// Each of these is decided from the folding's state alone, so the result
+/// does not depend on how the log is split into batches.
 ///
 /// A head marked for a rebuild is rebuilt before the next fact on any of
 /// its members reaches it, and at the end of every batch: `init(&head)`,
@@ -176,7 +192,7 @@ pub struct FoldingAggregates<E, V: RefSchema<E>, S, A, K = ()> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "E: Serialize, V: Serialize, S: Serialize, A: Serialize",
-    deserialize = "E: Deserialize<'de> + Eq + Hash, V: DeserializeOwned, S: Deserialize<'de>, \
+    deserialize = "E: Deserialize<'de>, V: DeserializeOwned, S: Deserialize<'de>, \
                    A: Deserialize<'de>"
 ))]
 pub struct FoldingAggregatesCheckpoint<E, V, S, A> {
@@ -212,11 +228,16 @@ where
     fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
         let folding = &self.folding.state;
         // Every key is a seen entity; first-seen order keeps it stable.
-        let aggregates = folding
+        let aggregates: Vec<(&E, &A)> = folding
             .entities
             .iter()
             .filter_map(|(entity, _)| self.aggregates.get_key_value(entity))
             .collect();
+        debug_assert_eq!(
+            aggregates.len(),
+            self.aggregates.len(),
+            "every aggregate key has a ledger"
+        );
         CheckpointRef {
             folding,
             aggregates,
@@ -302,6 +323,11 @@ where
         if self.dirty.contains(&head) {
             self.rebuild(&head, init, touched);
         }
+        let lineage = self.folding.lineage(fact.value());
+        // Only the head's own entries count under KeepTarget and Drop.
+        let own_before = *entity == head
+            && matches!(lineage, Lineage::KeepTarget | Lineage::Drop)
+            && self.folding.has_live_of_key(&head, fact.value());
 
         let status = Kind::of(self.folding.status(entity));
         let observed = self.folding.observe_open_tracked(&fact);
@@ -327,25 +353,93 @@ where
             );
             return;
         }
-        if self.passes_through(&fact, &head, observed.seq) {
-            if let Some(aggregate) = self.aggregates.get_mut(&head) {
-                FoldItem::<E, V, S>::dispatch(fact, aggregate);
-                touched.insert(head);
-                return;
+        match self.route(
+            &fact,
+            &head,
+            lineage,
+            own_before,
+            (observed.seq, observed.cancelled),
+        ) {
+            Route::Skip => return,
+            Route::Pass => {
+                if let Some(aggregate) = self.aggregates.get_mut(&head) {
+                    let retract = fact.operation() == Operation::Retract;
+                    FoldItem::<E, V, S>::dispatch(fact, aggregate);
+                    // As `aggregate_facts_into_with` does after a Retract.
+                    if retract && aggregate.is_retired() {
+                        self.aggregates.remove(&head);
+                    }
+                    touched.insert(head);
+                    return;
+                }
             }
+            Route::Rebuild => {}
         }
         self.dirty.insert(head);
     }
 
-    /// Whether `fact`, observed at `seq` on a member of `head`'s class
-    /// (which has members), can reach the head's aggregate as is: an
-    /// Assert under [`Lineage::Merge`] that leaves the value's earliest
-    /// stamp in the class where it was.
-    fn passes_through(&self, fact: &OpenFact<E, V, S>, head: &E, seq: u64) -> bool {
-        let value = fact.value();
-        if fact.operation() != Operation::Assert || self.folding.lineage(value) != Lineage::Merge {
-            return false;
+    /// How `fact`, just observed on a member of `head`'s class (which has
+    /// members, and kept its head), reaches the head's aggregate. Decided
+    /// from the ledgers alone, so the same way however the log is split
+    /// into batches. `own_before`: whether the head had a live value of
+    /// the fact's attribute before the fact, when `lineage` reads only
+    /// the head's own and the fact is on the head. `seq` is the fact's
+    /// tick, and `cancelled` whether it was a Retract that cancelled a
+    /// live value.
+    fn route(
+        &self,
+        fact: &OpenFact<E, V, S>,
+        head: &E,
+        lineage: Lineage,
+        own_before: bool,
+        (seq, cancelled): (u64, bool),
+    ) -> Route {
+        let (origin, value) = (fact.entity(), fact.value());
+        let pass_if = |pass: bool| if pass { Route::Pass } else { Route::Rebuild };
+        match (lineage, fact.operation()) {
+            (Lineage::Merge, Operation::Assert) => {
+                pass_if(self.merge_assert_passes(fact, head, seq))
+            }
+            // The value leaves the view with its only origin.
+            (Lineage::Merge, Operation::Retract) => {
+                pass_if(cancelled && !self.held_elsewhere(origin, value, head))
+            }
+            // Members never contribute.
+            (Lineage::Drop, _) if origin != head => Route::Skip,
+            // Members do not contribute while the head has its own.
+            (Lineage::KeepTarget, _) if origin != head => {
+                if self.folding.has_live_of_key(head, value) {
+                    Route::Skip
+                } else {
+                    Route::Rebuild
+                }
+            }
+            // The head's own entries, before and after: they are the view.
+            (Lineage::KeepTarget | Lineage::Drop, _) => {
+                pass_if(own_before && self.folding.has_live_of_key(head, value))
+            }
         }
+    }
+
+    /// Whether a member of `head`'s class other than `origin` holds `value`
+    /// live.
+    fn held_elsewhere(&self, origin: &E, value: &Attr<V>, head: &E) -> bool {
+        self.folding
+            .members(head)
+            .iter()
+            .filter(|member| *member != origin)
+            .any(|member| {
+                self.folding
+                    .ledger(member)
+                    .is_some_and(|ledger| ledger.get(value).is_some())
+            })
+    }
+
+    /// Whether `fact`, an Assert under [`Lineage::Merge`] observed at `seq`
+    /// on a member of `head`'s class, leaves the value's earliest stamp in
+    /// the class where it was.
+    fn merge_assert_passes(&self, fact: &OpenFact<E, V, S>, head: &E, seq: u64) -> bool {
+        let value = fact.value();
         let origin = fact.entity();
         let live = self
             .folding
@@ -360,7 +454,7 @@ where
         // Newly live on its origin: its `first` is the class's unless
         // another member asserted it later in time.
         let stamp = live.first;
-        let earlier_elsewhere = |member: &E| -> bool {
+        let new_assert_is_earlier = |member: &E| -> bool {
             self.folding
                 .ledger(member)
                 .and_then(|ledger| ledger.get(value))
@@ -371,7 +465,7 @@ where
             .members(head)
             .iter()
             .filter(|member| *member != origin)
-            .any(earlier_elsewhere)
+            .any(new_assert_is_earlier)
     }
 
     /// Rebuild `entity`'s aggregate from its view; see the
@@ -466,6 +560,17 @@ where
         FoldItem::<E, V, S>::dispatch(fact, &mut aggregate);
     }
     (!aggregate.is_retired()).then_some(aggregate)
+}
+
+/// How a fact on a class with members reaches the head's aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Not at all: the view does not change.
+    Skip,
+    /// Dispatched as is, with its own entity as the origin.
+    Pass,
+    /// The head is rebuilt from its view.
+    Rebuild,
 }
 
 /// The kind of an [`EntityStatus`], without the head: a change of head is

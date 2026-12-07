@@ -153,7 +153,7 @@ type AttrPredicate<A> = Box<dyn Fn(A) -> bool + Send + Sync>;
 type RuleFn<K> = dyn Fn(&AttrKey<K>) -> AttrRule + Send + Sync;
 
 /// How a [`Folding`] reads absorb edges and folds attributes; see the
-/// [module docs](crate::fold).
+/// [module docs](crate::folding).
 ///
 /// `A` is the value type's [`RefSchema::Attr`]. `K` is the attribute key
 /// views group values by (see [`FoldKey`]); the default `()` puts every
@@ -357,8 +357,10 @@ impl AttrRule {
 
 /// What an entity is, as seen by a [`Folding`]; see [`Folding::status`].
 ///
-/// Every entity has exactly one status.
+/// Every entity has exactly one status. It is `#[non_exhaustive]`: a later
+/// version may tell more statuses apart, so match it with a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum EntityStatus<'a, E> {
     /// Seen, not folded, and with at least one live value. A head with
     /// members is always live: it carries a live absorb edge.
@@ -397,15 +399,17 @@ pub struct Claim<'a, E> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "E: Serialize, V: Serialize, S: Serialize",
-    deserialize = "E: Deserialize<'de> + Eq + Hash, V: DeserializeOwned, S: Deserialize<'de>"
+    deserialize = "E: Deserialize<'de>, V: DeserializeOwned, S: Deserialize<'de>"
 ))]
 pub struct FoldingCheckpoint<E, V, S> {
     /// Every seen entity with its ledger, in first-seen order.
     entities: Vec<(E, Ledger<V, S>)>,
     /// The `seq` of the next fact.
     clock: u64,
-    /// Entities touched since the last [`Folding::take_touched`].
-    touched: HashSet<E>,
+    /// Entities touched since the last [`Folding::take_touched`], each
+    /// once, in the order they were first touched: so the checkpoint
+    /// serializes the same way every time.
+    touched: Vec<E>,
 }
 
 impl<E, V, S> Default for FoldingCheckpoint<E, V, S> {
@@ -413,12 +417,12 @@ impl<E, V, S> Default for FoldingCheckpoint<E, V, S> {
         Self {
             entities: Vec::new(),
             clock: 0,
-            touched: HashSet::new(),
+            touched: Vec::new(),
         }
     }
 }
 
-impl<E: Eq + Hash, V: Eq, S: Eq> PartialEq for FoldingCheckpoint<E, V, S> {
+impl<E: Eq, V: Eq, S: Eq> PartialEq for FoldingCheckpoint<E, V, S> {
     fn eq(&self, other: &Self) -> bool {
         self.entities == other.entities
             && self.clock == other.clock
@@ -426,7 +430,7 @@ impl<E: Eq + Hash, V: Eq, S: Eq> PartialEq for FoldingCheckpoint<E, V, S> {
     }
 }
 
-impl<E: Eq + Hash, V: Eq, S: Eq> Eq for FoldingCheckpoint<E, V, S> {}
+impl<E: Eq, V: Eq, S: Eq> Eq for FoldingCheckpoint<E, V, S> {}
 
 /// A live absorb edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -450,6 +454,10 @@ struct Structure<E> {
     members: HashMap<E, Vec<E>>,
     /// Inert competing claims `(by, target)`, by the edge's first stamp.
     claims: BTreeMap<Stamp, (E, E)>,
+    /// Head -> the greatest stamp of any live edge, inert ones included,
+    /// incident to a member of its class. Only heads with members: for an
+    /// entity in no class, it is the last of its `incident` stamps.
+    class_max: HashMap<E, Stamp>,
 }
 
 impl<E> Default for Structure<E> {
@@ -460,6 +468,7 @@ impl<E> Default for Structure<E> {
             head: HashMap::new(),
             members: HashMap::new(),
             claims: BTreeMap::new(),
+            class_max: HashMap::new(),
         }
     }
 }
@@ -525,7 +534,19 @@ impl<E: Eq + Hash + Clone> Structure<E> {
             .collect()
     }
 
-    /// One step of the procedure, for the live edge `stamp`.
+    /// The greatest stamp of any live edge incident to a member of the
+    /// class headed by `head`, if any.
+    fn class_max(&self, head: &E) -> Option<Stamp> {
+        if self.members.contains_key(head) {
+            return self.class_max.get(head).copied();
+        }
+        self.incident
+            .get(head)
+            .and_then(|stamps| stamps.last().copied())
+    }
+
+    /// One step of the procedure, for the live edge `stamp`. Every live
+    /// edge must be in `incident` already, for `class_max`.
     fn step(&mut self, stamp: Stamp) {
         let Edge { origin, target } = self.edges[&stamp].clone();
         let h = self.find(&origin).clone();
@@ -538,10 +559,14 @@ impl<E: Eq + Hash + Clone> Structure<E> {
             self.claims.insert(stamp, (origin, target));
             return;
         }
+        let max = self.class_max(&h).max(self.class_max(&r));
         let absorbed = self.members.remove(&r).unwrap_or_else(|| vec![r]);
         for member in &absorbed {
             self.head.insert(member.clone(), h.clone());
         }
+        self.class_max.remove(&absorbed[0]);
+        self.class_max
+            .insert(h.clone(), max.expect("the edge is incident to both"));
         self.members
             .entry(h.clone())
             .or_insert_with(|| vec![h])
@@ -555,6 +580,7 @@ impl<E: Eq + Hash + Clone> Structure<E> {
         for node in nodes {
             self.head.remove(node);
             self.members.remove(node);
+            self.class_max.remove(node);
         }
         self.claims.retain(|_, (by, _)| !set.contains(by));
         for stamp in self.edges_of(nodes) {
@@ -563,24 +589,48 @@ impl<E: Eq + Hash + Clone> Structure<E> {
     }
 
     /// Add the live edge `stamp`, recording in `touched` every entity whose
-    /// head changed, with its old and new heads.
-    fn connect(&mut self, stamp: Stamp, origin: E, target: E, touched: &mut HashSet<E>) {
-        let nodes = self.component([&origin, &target]);
-        // The fast path: the edge sorts after every live edge it connects
-        // to, so the procedure would take it last.
-        let last = self.edges_of(&nodes).last().is_none_or(|max| *max < stamp);
-        let before = self.heads_of(&nodes);
-        self.insert_edge(stamp, origin, target);
-        if last {
-            self.step(stamp);
-        } else {
+    /// head changed, with its old and new heads, in a deterministic order.
+    fn connect(&mut self, stamp: Stamp, origin: E, target: E, touched: &mut Vec<E>) {
+        let h = self.find(&origin).clone();
+        let r = self.find(&target).clone();
+        // The fast path: no live edge incident to `h`'s or `r`'s class,
+        // inert ones included, sorts after this one. Then no later edge
+        // meets either class, so each is taken as it was, and the
+        // procedure would take this edge last.
+        let last = [&h, &r]
+            .into_iter()
+            .all(|head| self.class_max(head).is_none_or(|max| max < stamp));
+        if !last {
+            // Re-run the procedure over the whole component.
+            let nodes = self.component([&origin, &target]);
+            let before = self.heads_of(&nodes);
+            self.insert_edge(stamp, origin, target);
             self.rebuild(&nodes);
+            self.diff(before, touched);
+            return;
         }
-        self.diff(before, touched);
+        let folds = r != h && target == r;
+        self.insert_edge(stamp, origin, target);
+        for head in [&h, &r] {
+            if let Some(max) = self.class_max.get_mut(head) {
+                *max = stamp;
+            }
+        }
+        if folds {
+            // Only `r`'s class changes head: to `h`.
+            let absorbed = self
+                .members
+                .get(&r)
+                .map_or(std::slice::from_ref(&r), Vec::as_slice);
+            for member in absorbed {
+                touched.extend([h.clone(), r.clone(), member.clone()]);
+            }
+        }
+        self.step(stamp);
     }
 
     /// Remove the live edge `stamp`, like [`connect`](Self::connect).
-    fn disconnect(&mut self, stamp: Stamp, touched: &mut HashSet<E>) {
+    fn disconnect(&mut self, stamp: Stamp, touched: &mut Vec<E>) {
         let Some(edge) = self.remove_edge(stamp) else {
             return;
         };
@@ -598,13 +648,11 @@ impl<E: Eq + Hash + Clone> Structure<E> {
             .collect()
     }
 
-    fn diff(&self, before: Vec<(E, E)>, touched: &mut HashSet<E>) {
+    fn diff(&self, before: Vec<(E, E)>, touched: &mut Vec<E>) {
         for (node, old) in before {
             let new = self.find(&node);
             if *new != old {
-                touched.insert(new.clone());
-                touched.insert(old);
-                touched.insert(node);
+                touched.extend([new.clone(), old, node]);
             }
         }
     }
@@ -617,11 +665,12 @@ impl<E: Eq + Hash> PartialEq for Structure<E> {
             && self.head == other.head
             && self.members == other.members
             && self.claims == other.claims
+            && self.class_max == other.class_max
     }
 }
 
 /// Entity folding over a fact stream: per-entity ledgers, and the classes
-/// of folded entities they derive. See the [module docs](crate::fold).
+/// of folded entities they derive. See the [module docs](crate::folding).
 ///
 /// Feed it every fact in log order with [`observe`](Self::observe) or
 /// [`observe_open`](Self::observe_open). Read the structure with
@@ -646,6 +695,8 @@ pub struct Folding<E, V: RefSchema<E>, S, K = ()> {
     state: FoldingCheckpoint<E, V, S>,
     /// Entity -> index into `state.entities`.
     index: HashMap<E, usize>,
+    /// The entities of `state.touched`, to keep them distinct.
+    touched: HashSet<E>,
     structure: Structure<E>,
 }
 
@@ -683,6 +734,7 @@ where
             policy,
             state: FoldingCheckpoint::default(),
             index: HashMap::new(),
+            touched: HashSet::new(),
             structure: Structure::default(),
         }
     }
@@ -712,10 +764,12 @@ where
         for stamp in stamps {
             structure.step(stamp);
         }
+        let touched = checkpoint.touched.iter().cloned().collect();
         Self {
             policy,
             state: checkpoint,
             index,
+            touched,
             structure,
         }
     }
@@ -767,7 +821,8 @@ where
         };
         let id = self.slot(entity);
         let ledger = &mut self.state.entities[id].1;
-        let mut changed = HashSet::new();
+        let mut changed = Vec::new();
+        let mut cancelled = false;
         match operation {
             Operation::Assert => {
                 let (group, _) = ledger.group_or_insert(|v| value.matches(v), || value.to_attr());
@@ -779,20 +834,31 @@ where
                 }
             }
             Operation::Retract => {
-                let cancelled = match ledger.group_of(|v| value.matches(v)) {
+                let retracted = match ledger.group_of(|v| value.matches(v)) {
                     Some(group) => ledger.retract(group),
                     None => Retracted::Absent,
                 };
-                if let (Retracted::Cancelled(live), Some(_)) = (cancelled, target) {
+                cancelled = matches!(retracted, Retracted::Cancelled(_));
+                if let (Retracted::Cancelled(live), Some(_)) = (retracted, target) {
                     self.structure.disconnect(live.first, &mut changed);
                 }
             }
         }
-        let touched = &mut self.state.touched;
-        touched.insert(entity.clone());
-        touched.insert(self.structure.find(entity).clone());
-        touched.extend(changed.iter().cloned());
-        Observed { seq, changed }
+        let head = self.structure.find(entity).clone();
+        for touched in [entity.clone(), head]
+            .into_iter()
+            .chain(changed.iter().cloned())
+        {
+            if !self.touched.contains(&touched) {
+                self.touched.insert(touched.clone());
+                self.state.touched.push(touched);
+            }
+        }
+        Observed {
+            seq,
+            changed,
+            cancelled,
+        }
     }
 
     /// The ledger of `entity`, if it was seen.
@@ -819,7 +885,8 @@ where
     /// for every entity whose head changed, the entity and its old and new
     /// heads (whose members changed).
     pub fn take_touched(&mut self) -> HashSet<E> {
-        std::mem::take(&mut self.state.touched)
+        self.state.touched.clear();
+        std::mem::take(&mut self.touched)
     }
 
     /// The status of `entity`; see [`EntityStatus`].
@@ -855,7 +922,7 @@ where
 
     /// The inert competing claims, in order of their edges' first stamps:
     /// live absorb edges whose target was already folded into another
-    /// head when the edge was taken. See the [module docs](crate::fold).
+    /// head when the edge was taken. See the [module docs](crate::folding).
     pub fn claims(&self) -> impl Iterator<Item = Claim<'_, E>> + '_ {
         self.structure
             .claims
@@ -901,7 +968,7 @@ where
             for live in ledger.live().iter() {
                 let value = ledger.value_of(live);
                 entries.push(Entry {
-                    key: AttrKey::of(value),
+                    key: KeyRef::of(value),
                     origin: Origin {
                         entity: origin,
                         first: live.first,
@@ -912,12 +979,20 @@ where
                 });
             }
         }
-        // Stamps are unique: every fact takes the next tick.
-        entries.sort_by_key(|entry| entry.origin.first);
         Some(FoldedEntity {
             head,
             entries,
             rule: self.policy.rule.as_deref(),
+        })
+    }
+
+    /// Whether `entity` has a live value with the attribute of `value`.
+    fn has_live_of_key(&self, entity: &E, value: &Attr<V>) -> bool {
+        self.ledger(entity).is_some_and(|ledger| {
+            ledger
+                .live()
+                .iter()
+                .any(|live| same_key::<K, V>(ledger.value_of(live), value))
         })
     }
 
@@ -936,7 +1011,18 @@ struct Observed<E> {
     /// The fact's tick of the clock.
     seq: u64,
     /// Every entity whose head changed, with its old and new heads.
-    changed: HashSet<E>,
+    changed: Vec<E>,
+    /// Whether the fact was a Retract that cancelled a live value.
+    cancelled: bool,
+}
+
+/// Whether `a` and `b` have the same [`AttrKey`], without building either.
+fn same_key<K: FoldKey<V> + Eq, V>(a: &Attr<V>, b: &Attr<V>) -> bool {
+    match (a, b) {
+        (Attr::Known(a), Attr::Known(b)) => K::fold_key(a) == K::fold_key(b),
+        (Attr::Unknown(a), Attr::Unknown(b)) => a.t == b.t,
+        _ => false,
+    }
 }
 
 /// The target of `value` if it is an absorb edge under `policy`.
@@ -950,9 +1036,52 @@ fn absorb_target<'v, E, V: RefSchema<E>, K>(
 
 /// One live value of one member, keyed.
 struct Entry<'a, E, V, S, K> {
-    key: AttrKey<K>,
+    key: KeyRef<'a, K>,
     origin: Origin<'a, E, S>,
     value: &'a Attr<V>,
+}
+
+/// An [`AttrKey`] that borrows the tag of an unknown value.
+#[derive(PartialEq)]
+enum KeyRef<'a, K> {
+    Known(K),
+    Unknown(&'a str),
+}
+
+impl<'a, K> KeyRef<'a, K> {
+    /// The key of `value`.
+    fn of<V>(value: &'a Attr<V>) -> Self
+    where
+        K: FoldKey<V>,
+    {
+        match value {
+            Attr::Known(known) => KeyRef::Known(K::fold_key(known)),
+            Attr::Unknown(unknown) => KeyRef::Unknown(&unknown.t),
+        }
+    }
+
+    /// Whether this is `key`.
+    fn is(&self, key: &AttrKey<K>) -> bool
+    where
+        K: PartialEq,
+    {
+        match (self, key) {
+            (KeyRef::Known(a), AttrKey::Known(b)) => a == b,
+            (KeyRef::Unknown(a), AttrKey::Unknown(b)) => *a == b,
+            _ => false,
+        }
+    }
+
+    /// The owned key.
+    fn to_key(&self) -> AttrKey<K>
+    where
+        K: Clone,
+    {
+        match self {
+            KeyRef::Known(k) => AttrKey::Known(k.clone()),
+            KeyRef::Unknown(t) => AttrKey::Unknown((*t).to_owned()),
+        }
+    }
 }
 
 /// A class read as one entity: the folded view of a head; see
@@ -962,7 +1091,8 @@ struct Entry<'a, E, V, S, K> {
 /// [`attrs`](Self::attrs). It borrows the [`Folding`].
 pub struct FoldedEntity<'a, E, V, S, K = ()> {
     head: &'a E,
-    /// Every live value of every member, by first stamp.
+    /// Every live value of every member: member by member, so each
+    /// member's values are contiguous (see [`group`]).
     entries: Vec<Entry<'a, E, V, S, K>>,
     rule: Option<&'a RuleFn<K>>,
 }
@@ -987,7 +1117,7 @@ impl<'a, E: Eq, V: Eq, S, K: Eq + Clone> FoldedEntity<'a, E, V, S, K> {
     /// Empty if no contributing member has a live value for it.
     pub fn attr(&self, key: &AttrKey<K>) -> FoldedAttr<'a, E, V, S, K> {
         let rule = self.rule.map_or_else(AttrRule::default, |rule| rule(key));
-        let of_key = || self.entries.iter().filter(move |entry| entry.key == *key);
+        let of_key = || self.entries.iter().filter(move |entry| entry.key.is(key));
         let own = |entry: &&Entry<'a, E, V, S, K>| entry.origin.entity == self.head;
         let has_own = || of_key().any(|entry| own(&entry));
         let values = match rule.lineage {
@@ -1005,7 +1135,7 @@ impl<'a, E: Eq, V: Eq, S, K: Eq + Clone> FoldedEntity<'a, E, V, S, K> {
     /// Every attribute with at least one value, in order of their least
     /// `first` stamps.
     pub fn attrs(&self) -> Vec<FoldedAttr<'a, E, V, S, K>> {
-        let mut keys: Vec<&AttrKey<K>> = Vec::new();
+        let mut keys: Vec<&KeyRef<'a, K>> = Vec::new();
         for entry in &self.entries {
             if !keys.contains(&&entry.key) {
                 keys.push(&entry.key);
@@ -1013,7 +1143,7 @@ impl<'a, E: Eq, V: Eq, S, K: Eq + Clone> FoldedEntity<'a, E, V, S, K> {
         }
         let mut attrs: Vec<_> = keys
             .into_iter()
-            .map(|key| self.attr(key))
+            .map(|key| self.attr(&key.to_key()))
             .filter(|attr| !attr.values.is_empty())
             .collect();
         attrs.sort_by_key(|attr| attr.values[0].first);
@@ -1021,22 +1151,36 @@ impl<'a, E: Eq, V: Eq, S, K: Eq + Clone> FoldedEntity<'a, E, V, S, K> {
     }
 }
 
-/// Group `entries`, sorted by first stamp, by value: one [`FoldedLive`]
-/// per distinct value, in order of first stamps.
+/// Group `entries`, each member's contiguous, by value: one [`FoldedLive`]
+/// per distinct value, in order of first stamps, its origins too.
+///
+/// One member's live values are distinct already (one live entry per
+/// value), so an entry is only compared with the values of the members
+/// before its own: a class of one groups in one pass.
 fn group<'a, 'e, E, V, S, K>(
     entries: impl Iterator<Item = &'e Entry<'a, E, V, S, K>>,
 ) -> Vec<FoldedLive<'a, E, V, S>>
 where
     'a: 'e,
     V: Eq + 'a,
-    E: 'a,
+    E: Eq + 'a,
     S: 'a,
     K: 'e,
 {
     let mut values: Vec<FoldedLive<'a, E, V, S>> = Vec::new();
+    let mut member: Option<&'a E> = None;
+    // The values grouped before `member`'s entries.
+    let mut earlier = 0;
     for entry in entries {
         let origin = entry.origin;
-        match values.iter_mut().find(|live| live.value == entry.value) {
+        if member != Some(origin.entity) {
+            member = Some(origin.entity);
+            earlier = values.len();
+        }
+        match values[..earlier]
+            .iter_mut()
+            .find(|live| live.value == entry.value)
+        {
             Some(live) => live.add(origin),
             None => values.push(FoldedLive {
                 value: entry.value,
@@ -1047,16 +1191,32 @@ where
             }),
         }
     }
+    // Stamps are unique: every fact takes the next tick.
+    for live in &mut values {
+        live.origins.sort_by_key(|origin| origin.first);
+    }
+    values.sort_by_key(|live| live.first);
     values
 }
 
 /// One attribute of a [`FoldedEntity`]: its values, and its projections.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct FoldedAttr<'a, E, V, S, K = ()> {
     key: AttrKey<K>,
     rule: AttrRule,
     /// By first stamp.
     values: Vec<FoldedLive<'a, E, V, S>>,
+}
+
+/// Needs only `K: Clone`: the values are borrowed.
+impl<E, V, S, K: Clone> Clone for FoldedAttr<'_, E, V, S, K> {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            rule: self.rule,
+            values: self.values.clone(),
+        }
+    }
 }
 
 impl<'a, E, V, S, K> FoldedAttr<'a, E, V, S, K> {
@@ -1117,7 +1277,7 @@ impl<'a, E, V, S, K> FoldedAttr<'a, E, V, S, K> {
 ///
 /// To remove it from the view, retract it on every origin;
 /// [`retract_folded`] writes those facts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FoldedLive<'a, E, V, S> {
     /// The value.
@@ -1130,6 +1290,19 @@ pub struct FoldedLive<'a, E, V, S> {
     pub source: &'a S,
     /// The contributing members it is live on, by their `first` stamps.
     pub origins: Vec<Origin<'a, E, S>>,
+}
+
+/// No bounds: everything but the origins is borrowed or `Copy`.
+impl<E, V, S> Clone for FoldedLive<'_, E, V, S> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value,
+            first: self.first,
+            last: self.last,
+            source: self.source,
+            origins: self.origins.clone(),
+        }
+    }
 }
 
 impl<'a, E, V, S> FoldedLive<'a, E, V, S> {
@@ -1394,6 +1567,35 @@ mod tests {
             values_of(&folding, A, Kind::Tag),
             vec![(Val::Tag(1), vec![A]), (Val::Tag(2), vec![B])]
         );
+    }
+
+    #[test]
+    fn folded_values_and_attributes_clone_without_bounds_on_entity_or_source() {
+        /// Neither `Clone` nor `Copy`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Opaque;
+        let value: Attr<u8> = Attr::Known(1);
+        let stamp = Stamp { at: t(1), seq: 0 };
+        let origin = Origin {
+            entity: &Opaque,
+            first: stamp,
+            last: stamp,
+            source: &Opaque,
+        };
+        let live = FoldedLive {
+            value: &value,
+            first: stamp,
+            last: stamp,
+            source: &Opaque,
+            origins: vec![origin],
+        };
+        assert_eq!(live.clone(), live);
+        let attr: FoldedAttr<'_, Opaque, u8, Opaque> = FoldedAttr {
+            key: AttrKey::Known(()),
+            rule: AttrRule::default(),
+            values: vec![live],
+        };
+        assert_eq!(attr.clone(), attr);
     }
 
     #[test]
@@ -1818,6 +2020,25 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_serializes_deterministically_with_touched_in_first_seen_order() {
+        let build = || {
+            let mut folding = F::new(policy());
+            for e in (10..60).rev() {
+                assert_at(&mut folding, e, Val::Name(1), 0);
+            }
+            // X has no ledger: it is touched by the fold alone.
+            absorbs(&mut folding, A, X, 1);
+            folding
+        };
+        let (one, two) = (build(), build());
+        let json = serde_json::to_string(&one).expect("serialize");
+        assert_eq!(json, serde_json::to_string(&two).expect("serialize"));
+        let mut expected: Vec<Id> = (10..60).rev().collect();
+        expected.extend([A, X]);
+        assert_eq!(one.state.touched, expected);
+    }
+
+    #[test]
     fn a_checkpoint_resumes_to_the_same_state() {
         let mut folding = F::new(policy());
         absorbs(&mut folding, B, X, 5);
@@ -1872,7 +2093,7 @@ mod tests {
             ]
         }
 
-        fn ops() -> impl Strategy<Value = Vec<Op>> {
+        fn random_ops() -> impl Strategy<Value = Vec<Op>> {
             prop::collection::vec(
                 (
                     prop::bool::weighted(0.6),
@@ -1890,6 +2111,52 @@ mod tests {
                     }),
                 0..32,
             )
+        }
+
+        fn assert_op(entity: Id, value: Val, at: i64) -> Op {
+            Op {
+                assert: true,
+                entity,
+                value: Attr::Known(value),
+                at,
+                source: 0,
+            }
+        }
+
+        /// A three-member class `h ⊃ m1 ⊃ m2`, files on both members but
+        /// none on the head (the KeepTarget fallback), and a competing
+        /// claim `c → m2` taken last: the cases random logs rarely reach.
+        /// Over the entities in some order, at random timestamps.
+        fn skeleton() -> impl Strategy<Value = Vec<Op>> {
+            (
+                Just((0..ENTITIES).collect::<Vec<Id>>()).prop_shuffle(),
+                [0..2i64, 0..2i64, 0..3i64, 0..3i64],
+                0..2u8,
+            )
+                .prop_map(|(order, [t1, t2, t3, t4], file)| {
+                    let [h, m1, m2, c] = [order[0], order[1], order[2], order[3]];
+                    vec![
+                        assert_op(h, Val::Absorbs(m1), t1),
+                        assert_op(m1, Val::Absorbs(m2), t2),
+                        assert_op(m1, Val::File(file), t3),
+                        assert_op(m2, Val::File(1 - file), t4),
+                        // Last in the log, at the latest timestamp.
+                        assert_op(c, Val::Absorbs(m2), 2),
+                    ]
+                })
+        }
+
+        /// `noise` after a [`skeleton`].
+        fn with_skeleton(noise: impl Strategy<Value = Vec<Op>>) -> impl Strategy<Value = Vec<Op>> {
+            (skeleton(), noise).prop_map(|(mut ops, noise)| {
+                ops.extend(noise);
+                ops
+            })
+        }
+
+        /// Random logs, and half the time a [`skeleton`] first.
+        fn ops() -> impl Strategy<Value = Vec<Op>> {
+            prop_oneof![random_ops(), with_skeleton(random_ops())]
         }
 
         fn fact(op: &Op) -> OpenFact<Id, Val, u8> {
@@ -2138,7 +2405,12 @@ mod tests {
             ]
         }
 
+        /// Random logs, and half the time a [`skeleton`] first.
         fn view_ops() -> impl Strategy<Value = Vec<Op>> {
+            prop_oneof![random_view_ops(), with_skeleton(random_view_ops())]
+        }
+
+        fn random_view_ops() -> impl Strategy<Value = Vec<Op>> {
             prop::collection::vec(
                 (
                     prop::bool::weighted(0.6),
@@ -2529,6 +2801,38 @@ mod tests {
             Ok(None)
         }
 
+        /// The view generator reaches, often, a class of three or more
+        /// whose head reads its files from the lineage (the KeepTarget
+        /// fallback) while a claim competes. Deterministic: a fixed seed.
+        #[test]
+        fn the_view_generator_often_reaches_fallback_classes_with_a_claim() {
+            use proptest::strategy::ValueTree;
+            use proptest::test_runner::TestRunner;
+
+            let mut runner = TestRunner::deterministic();
+            let strategy = view_ops();
+            let n = 200;
+            let reached = (0..n)
+                .filter(|_| {
+                    let ops = strategy.new_tree(&mut runner).expect("a log").current();
+                    let folding = fold_view(&ops);
+                    let fallback = (0..ALL).any(|h| {
+                        folding.members(&h).len() >= 3
+                            && folding.view(&h).is_some_and(|view| {
+                                let files = view.attr(&AttrKey::Known(Kind::File));
+                                !files.is_empty()
+                                    && files
+                                        .union()
+                                        .iter()
+                                        .all(|l| l.origins.iter().all(|o| *o.entity != h))
+                            })
+                    });
+                    fallback && folding.claims().next().is_some()
+                })
+                .count();
+            assert!(reached >= n / 10, "reached {reached} of {n}");
+        }
+
         fn retract_op(entity: Id, value: Attr<Val>) -> Op {
             Op {
                 assert: false,
@@ -2827,6 +3131,134 @@ mod tests {
                     folding.observe_open(&fact(&op));
                     ops.push(op);
                 }
+            }
+
+            /// L8 with claimants that are themselves folded or chained: the
+            /// earliest live claim on X wins, X joins the winner's class
+            /// (under its head), the other live claims on X are listed in
+            /// order unless their claimant is in that class, and
+            /// retracting the winner hands X over. The model agrees at
+            /// every step.
+            #[test]
+            fn l8_claims_by_folded_and_chained_claimants_hand_over(
+                chain in prop::option::of((
+                    Just((0..ENTITIES).collect::<Vec<Id>>()).prop_shuffle(),
+                    [0..3i64, 0..3i64, 0..3i64, 0..3i64],
+                )),
+                raw in prop::collection::vec(
+                    (
+                        prop::bool::weighted(0.6),
+                        0..ENTITIES,
+                        prop_oneof![3 => Just(0u8), 2 => Just(1u8), 1 => Just(2u8)],
+                        0..ENTITIES,
+                        0..3i64,
+                    ),
+                    0..24,
+                ),
+            ) {
+                // A chain a ⊃ b ⊃ c claiming X, and d claiming X too.
+                let mut ops: Vec<Op> = chain
+                    .map(|(order, [t1, t2, t3, t4])| {
+                        let [a, b, c, d] = [order[0], order[1], order[2], order[3]];
+                        vec![
+                            assert_op(a, Val::Absorbs(b), t1),
+                            assert_op(b, Val::Absorbs(c), t2),
+                            assert_op(c, Val::Absorbs(X), t3),
+                            assert_op(d, Val::Absorbs(X), t4),
+                        ]
+                    })
+                    .unwrap_or_default();
+                ops.extend(raw.into_iter().map(|(assert, entity, kind, other, at)| Op {
+                    assert,
+                    entity,
+                    value: Attr::Known(match kind {
+                        0 => Val::Absorbs(X),
+                        1 => Val::Absorbs(other),
+                        _ => Val::Name(0),
+                    }),
+                    at,
+                    source: 0,
+                }));
+                let mut folding = fold(&ops);
+                loop {
+                    prop_assert_eq!(shape(&folding), model(&ops));
+                    check_invariants(&folding)?;
+                    let live = live_claims(&ops, X);
+                    let on_x: Vec<(Id, Id)> = folding
+                        .claims()
+                        .filter(|c| *c.target == X)
+                        .map(|c| (*c.by, *c.holder))
+                        .collect();
+                    let Some(&(_, winner)) = live.first() else {
+                        prop_assert_eq!(folding.status(&X), EntityStatus::Unknown);
+                        prop_assert!(on_x.is_empty());
+                        break;
+                    };
+                    let head = *folding.head(&winner);
+                    prop_assert_eq!(folding.status(&X), EntityStatus::FoldedInto(&head));
+                    prop_assert!(folding.members(&head).contains(&X));
+
+                    let losers: Vec<Id> = live[1..].iter().map(|&(_, by)| by).collect();
+                    let listed: Vec<Id> = on_x.iter().map(|&(by, _)| by).collect();
+                    prop_assert!(on_x.iter().all(|&(_, holder)| holder == head));
+                    let in_order: Vec<Id> =
+                        losers.iter().copied().filter(|by| listed.contains(by)).collect();
+                    prop_assert_eq!(&listed, &in_order, "listed claims are losers, in order");
+                    for by in &losers {
+                        prop_assert!(
+                            listed.contains(by) || *folding.head(by) == head,
+                            "loser {} unlisted outside the class", by
+                        );
+                    }
+
+                    // Retract the winner's edge.
+                    let op = Op {
+                        assert: false,
+                        entity: winner,
+                        value: Attr::Known(Val::Absorbs(X)),
+                        at: 0,
+                        source: 1,
+                    };
+                    folding.observe_open(&fact(&op));
+                    ops.push(op);
+                }
+            }
+
+            /// Reordering the log leaves status, head, members and claims
+            /// unchanged as long as it keeps: the order of the non-edge
+            /// facts of each entity; the order of the facts of each edge
+            /// (entity and value), which decides its liveness and first
+            /// assert; and the order among edge facts with equal
+            /// timestamps, which breaks ties between stamps.
+            #[test]
+            fn a_reordering_keeping_edge_order_by_stamp_leaves_the_structure(
+                ops in ops(),
+                priority in prop::collection::vec(any::<u32>(), 48),
+            ) {
+                let is_edge = |o: &Op| matches!(o.value, Attr::Known(Val::Absorbs(_)));
+                // Whether line `i` must stay before line `j > i`.
+                let keeps = |i: usize, j: usize| {
+                    let (a, b) = (&ops[i], &ops[j]);
+                    match (is_edge(a), is_edge(b)) {
+                        (false, false) => a.entity == b.entity,
+                        (true, true) => {
+                            (a.entity == b.entity && a.value == b.value) || a.at == b.at
+                        }
+                        _ => false,
+                    }
+                };
+                let n = ops.len();
+                let mut placed = vec![false; n];
+                let mut reordered = Vec::with_capacity(n);
+                while reordered.len() < n {
+                    let next = (0..n)
+                        .filter(|&j| !placed[j] && (0..j).all(|i| placed[i] || !keeps(i, j)))
+                        .min_by_key(|&j| (priority[j % priority.len()], j))
+                        .expect("the earliest unplaced line is free");
+                    placed[next] = true;
+                    reordered.push(ops[next].clone());
+                }
+                prop_assert_eq!(shape(&fold(&reordered)), shape(&fold(&ops)));
             }
 
             /// L10: an entity not in `take_touched` kept its status and its

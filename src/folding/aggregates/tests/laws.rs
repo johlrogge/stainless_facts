@@ -3,7 +3,7 @@
 //! and the touched-set contract.
 
 use super::*;
-use crate::{aggregate_open_facts_into_with, Stamp};
+use crate::{aggregate_open_facts_into_with, FoldedLive};
 use proptest::prelude::*;
 use serde_json::json;
 
@@ -36,7 +36,53 @@ fn value() -> impl Strategy<Value = Attr<Val>> {
     ]
 }
 
+/// Random logs, and half the time a [`skeleton`] first.
 fn ops() -> impl Strategy<Value = Vec<Op>> {
+    prop_oneof![
+        random_ops(),
+        (skeleton(), random_ops()).prop_map(|(mut ops, noise)| {
+            ops.extend(noise);
+            ops
+        }),
+    ]
+}
+
+fn assert_op(entity: Id, value: Val, at: i64) -> Op {
+    Op {
+        assert: true,
+        entity,
+        value: Attr::Known(value),
+        at,
+        source: 0,
+    }
+}
+
+/// A three-member class `h ⊃ m1 ⊃ m2`, files on both members but none on
+/// the head (the KeepTarget fallback), tags and secrets across the class,
+/// and a competing claim `c → m2` taken last: the cases random logs rarely
+/// reach, and where most of the pass-through rules apply.
+fn skeleton() -> impl Strategy<Value = Vec<Op>> {
+    (
+        Just((0..ENTITIES).collect::<Vec<Id>>()).prop_shuffle(),
+        [0..2i64, 0..2i64, 0..3i64, 0..3i64],
+        0..2u8,
+    )
+        .prop_map(|(order, [t1, t2, t3, t4], n)| {
+            let [h, m1, m2, c] = [order[0], order[1], order[2], order[3]];
+            vec![
+                assert_op(h, Val::Absorbs(m1), t1),
+                assert_op(m1, Val::Absorbs(m2), t2),
+                assert_op(m1, Val::File(n), t3),
+                assert_op(m2, Val::File(1 - n), t4),
+                assert_op(m2, Val::Tag(n), t3),
+                assert_op(m1, Val::Secret(n), t4),
+                // Last in the log, at the latest timestamp.
+                assert_op(c, Val::Absorbs(m2), 2),
+            ]
+        })
+}
+
+fn random_ops() -> impl Strategy<Value = Vec<Op>> {
     prop::collection::vec(
         (
             prop::bool::weighted(0.6),
@@ -167,6 +213,47 @@ fn set_values(set: &Set) -> Vec<Snap> {
         .collect()
 }
 
+/// What a single live set over every attribute picks: its values in
+/// `first` order, its latest and its earliest.
+#[derive(Debug, PartialEq, Eq)]
+struct Picks {
+    order: Vec<Attr<Val>>,
+    latest: Option<Attr<Val>>,
+    earliest: Option<Attr<Val>>,
+}
+
+/// The view's picks, from its own stamps (fold-local `seq` included): every
+/// value sorted by full `first` stamp, and the latest and earliest of the
+/// attributes' own `latest()` and `earliest()`.
+fn view_picks(fa: &FA<Set>, entity: Id) -> Option<Picks> {
+    let view = fa.folding().view(&entity)?;
+    let attrs = view.attrs();
+    let mut lives: Vec<_> = attrs.iter().flat_map(|attr| attr.union()).collect();
+    lives.sort_by_key(|live| live.first);
+    let value = |live: &FoldedLive<'_, Id, Val, u8>| live.value.clone();
+    Some(Picks {
+        order: lives.into_iter().map(value).collect(),
+        latest: attrs
+            .iter()
+            .filter_map(|attr| attr.latest())
+            .max_by_key(|live| live.last)
+            .map(value),
+        earliest: attrs
+            .iter()
+            .filter_map(|attr| attr.earliest())
+            .min_by_key(|live| live.first)
+            .map(value),
+    })
+}
+
+fn set_picks(set: &Set) -> Picks {
+    Picks {
+        order: set.0.iter().map(|live| live.value.clone()).collect(),
+        latest: set.0.latest().map(|live| live.value.clone()),
+        earliest: set.0.earliest().map(|live| live.value.clone()),
+    }
+}
+
 /// Agreement with the view and L11, after every fact.
 fn check_against_views(fa: &FA<Set>) -> Result<(), TestCaseError> {
     for e in 0..ALL {
@@ -174,9 +261,8 @@ fn check_against_views(fa: &FA<Set>) -> Result<(), TestCaseError> {
         prop_assert_eq!(fa.get(&e).is_some(), live, "L11 for {}", e);
         if let (Some(set), Some(view)) = (fa.get(&e), view_values(fa, e)) {
             same_values(set_values(set), view)?;
-            // Order agrees with first stamps too.
-            let firsts: Vec<Stamp> = set.0.iter().map(|l| l.first).collect();
-            prop_assert!(firsts.windows(2).all(|w| w[0] < w[1]));
+            // Order and picks agree with the view's full stamps too.
+            prop_assert_eq!(Some(set_picks(set)), view_picks(fa, e), "picks of {}", e);
         }
         let resolved = fa.get_resolved(&e).map(|(head, _)| *head);
         let head = *fa.folding().head(&e);

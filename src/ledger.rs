@@ -1,6 +1,6 @@
 //! The per-entity ledger: every distinct value seen on one entity, and the
-//! live ones under the ADR-001 rule. Crate-internal, shared by prune (and
-//! the upcoming entity folding).
+//! live ones under the ADR-001 rule. Crate-internal, shared by prune and
+//! entity folding.
 //!
 //! Values are grouped by `Attr<V>` equality; a value's index in first-seen
 //! order is its group id, and the [`LiveSet`] holds the live group ids. So
