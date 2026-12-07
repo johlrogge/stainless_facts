@@ -7,13 +7,66 @@
 //! the set needs no bound on `V`, and callers can keep per-group data of
 //! their own in a parallel vector.
 
-use crate::live::{Asserted, Live, LiveSet, Retracted};
-use crate::Attr;
+use crate::live::{Asserted, Live, LiveSet, Retracted, Stamp};
+use crate::{Attr, UnknownAttribute};
 use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// A value borrowed from a [`Fact`](crate::Fact) or an
+/// [`OpenFact`](crate::OpenFact), matched against a ledger's values without
+/// cloning it first.
+pub(crate) enum AttrRef<'a, V> {
+    Known(&'a V),
+    Unknown(&'a UnknownAttribute),
+}
+
+impl<V> Clone for AttrRef<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V> Copy for AttrRef<'_, V> {}
+
+impl<'a, V> From<&'a Attr<V>> for AttrRef<'a, V> {
+    fn from(attr: &'a Attr<V>) -> Self {
+        match attr {
+            Attr::Known(value) => AttrRef::Known(value),
+            Attr::Unknown(unknown) => AttrRef::Unknown(unknown),
+        }
+    }
+}
+
+impl<V: Eq + Clone> AttrRef<'_, V> {
+    /// Whether `attr` is equal to this value.
+    pub(crate) fn matches(self, attr: &Attr<V>) -> bool {
+        match (self, attr) {
+            (AttrRef::Known(a), Attr::Known(b)) => a == b,
+            (AttrRef::Unknown(a), Attr::Unknown(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// An owned copy of this value.
+    pub(crate) fn to_attr(self) -> Attr<V> {
+        match self {
+            AttrRef::Known(v) => Attr::Known(v.clone()),
+            AttrRef::Unknown(u) => Attr::Unknown(u.clone()),
+        }
+    }
+}
 
 /// The folded state of one entity: its distinct values, and the live ones
 /// by index into `values`.
-#[derive(Debug, Clone)]
+///
+/// It is plain data, `Serialize` and `Deserialize`, so it can be part of a
+/// checkpoint; deserializing does not validate it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "V: Serialize, S: Serialize",
+    deserialize = "V: DeserializeOwned, S: Deserialize<'de>"
+))]
 pub(crate) struct Ledger<V, S> {
     /// Every distinct value seen on the entity, in first-seen order. A
     /// value's index is its group id.
@@ -68,9 +121,25 @@ impl<V, S> Ledger<V, S> {
         }
     }
 
+    /// The group id of the first value `matches` accepts, if any.
+    pub(crate) fn group_of(&self, matches: impl FnMut(&Attr<V>) -> bool) -> Option<usize> {
+        self.values.iter().position(matches)
+    }
+
     /// Assert the value of `group`; see [`LiveSet::assert`].
     pub(crate) fn assert(&mut self, group: usize, at: DateTime<Utc>, source: S) -> Asserted {
         self.live.assert(group, at, source)
+    }
+
+    /// Assert the value of `group` with a caller-supplied `stamp`; see
+    /// `LiveSet::assert_stamped` for what the caller guarantees.
+    ///
+    /// Use either this or [`assert`](Self::assert) on one ledger, not both:
+    /// with stamps from a shared counter, the set's own counter only tracks
+    /// the last supplied `seq`, so comparing a stamp to it says nothing
+    /// about whether this assert refreshed `last`.
+    pub(crate) fn assert_stamped(&mut self, group: usize, stamp: Stamp, source: S) -> Asserted {
+        self.live.assert_stamped(group, stamp, source)
     }
 
     /// Retract the value of `group`; see [`LiveSet::retract`].

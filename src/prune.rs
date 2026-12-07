@@ -20,7 +20,7 @@
 //!   [`source`](LiveValue::source)). F may be L. Every Retract is dropped.
 //!
 //! [`Attr::Unknown`] values follow the same rule, with
-//! [`UnknownAttribute`] equality, so JSON `1` and `1.0` are different
+//! [`UnknownAttribute`](crate::UnknownAttribute) equality, so JSON `1` and `1.0` are different
 //! values.
 //!
 //! An entity with no live value is dropped ([`DropReason::Empty`]) without
@@ -187,10 +187,12 @@
 //! assert_eq!((report.lines, report.kept_lines, report.kept_entities), (6, 2, 1));
 //! ```
 
-use crate::ledger::Ledger;
+use crate::ledger::{AttrRef, Ledger};
 use crate::live::{Asserted, Live, Retracted, Stamp};
 use crate::refs::{Owner, RefIndex, RefKind, RefSchema};
-use crate::{Attr, Fact, OpenFact, Operation, UnknownAttribute};
+#[cfg(test)]
+use crate::UnknownAttribute;
+use crate::{Attr, Fact, OpenFact, Operation};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -781,37 +783,6 @@ impl<K> Lines<K> {
             .iter()
             .flat_map(|g| g.all.iter())
             .chain(&self.unreadable)
-    }
-}
-
-/// A value borrowed from a [`Fact`] or an [`OpenFact`].
-enum AttrRef<'a, V> {
-    Known(&'a V),
-    Unknown(&'a UnknownAttribute),
-}
-
-impl<V> Clone for AttrRef<'_, V> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<V> Copy for AttrRef<'_, V> {}
-
-impl<V: Eq + Clone> AttrRef<'_, V> {
-    fn matches(self, attr: &Attr<V>) -> bool {
-        match (self, attr) {
-            (AttrRef::Known(a), Attr::Known(b)) => a == b,
-            (AttrRef::Unknown(a), Attr::Unknown(b)) => a == b,
-            _ => false,
-        }
-    }
-
-    fn to_attr(self) -> Attr<V> {
-        match self {
-            AttrRef::Known(v) => Attr::Known(v.clone()),
-            AttrRef::Unknown(u) => Attr::Unknown(u.clone()),
-        }
     }
 }
 
