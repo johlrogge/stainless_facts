@@ -10,8 +10,9 @@ use super::common::{acquire_lock_blocking, same_file, MAX_REOPENS};
 use super::{LineCursor, ReadError, WriteError};
 use crate::prune::RefState;
 use crate::store::DEFAULT_LOCK_TIMEOUT;
-use crate::{Fact, NoRefs, OpenFact, PruneReport, PruneRule, Pruner, StreamPosition};
+use crate::{Fact, NoRefs, PruneReport, PruneRule, Pruner, StreamPosition};
 use serde::de::DeserializeOwned;
+use serde_json::Value as JsonValue;
 use std::fmt;
 use std::fs::File;
 use std::hash::Hash;
@@ -136,10 +137,13 @@ type Approve<E> = Box<dyn FnOnce(&PruneReport<E>) -> bool + Send>;
 ///    fail with [`WriteError::LockTimeout`] while a prune runs.
 /// 2. Check that the open file is still the file at the path (reopening and
 ///    retrying if it was replaced), as the writers do.
-/// 3. Read every line, decoding it as an [`OpenFact`], into the pruner.
-///    Lines that do not decode, and an unterminated last line, are
-///    unreadable: under [`Unreadable::Fail`] (the default) the run fails
-///    here.
+/// 3. Read every line into the pruner with [`Pruner::observe_raw`]: the
+///    value is decoded as an [`OpenFact`](crate::OpenFact) would be, and its
+///    raw JSON feeds the
+///    [conflation guard](mod@crate::prune#the-conflation-guard), so an
+///    entity whose values this schema conflates is kept verbatim. Lines
+///    that do not decode, and an unterminated last line, are unreadable:
+///    under [`Unreadable::Fail`] (the default) the run fails here.
 /// 4. Plan with the rule, and ask the [`approve`](Self::approve) hook.
 /// 5. If nothing would be dropped, stop: [`Outcome::Unchanged`].
 /// 6. Otherwise copy the raw bytes of the kept lines (and, under
@@ -465,9 +469,13 @@ where
         LineCursor::open_at(file.try_clone()?, StreamPosition::START).map_err(cursor_error)?;
     while let Some(line) = cursor.next_line_with_start() {
         let (start, bytes) = line?;
-        let decoded: Result<OpenFact<E, V, S>, _> = Fact::decode_bytes(bytes);
-        match decoded {
-            Ok(fact) => pruner.observe_open(StreamPosition::from_offset(start), &fact),
+        // The value stays raw JSON so the pruner's conflation guard can
+        // compare it; `observe_raw` derives the `Attr<V>` from it.
+        let at = StreamPosition::from_offset(start);
+        let observed = Fact::<E, JsonValue, S>::decode_bytes(bytes)
+            .and_then(|fact| pruner.observe_raw(at, &fact));
+        match observed {
+            Ok(()) => {}
             Err(e) => {
                 scanned.at.push(start);
                 scanned.unreadable(start, LineError::Decode(e));
@@ -588,6 +596,7 @@ mod tests {
     enum Val {
         Bpm(u16),
         Tag(String),
+        At { x: u8 },
     }
 
     type F = Fact<String, Val, String>;
@@ -676,6 +685,32 @@ mod tests {
         assert_eq!(report.plan.dropped_lines, 2);
         assert_eq!(report.unreadable_kept, 0);
         assert_eq!(names(&dir), vec!["facts.stream"]);
+    }
+
+    #[test]
+    fn an_entity_whose_values_only_this_schema_conflates_is_kept_verbatim() {
+        // A newer writer added `extra`; this schema ignores it, so the
+        // retract looks like it cancels the assert.
+        let c0 = "[\"c1\",{\"t\":\"At\",\"v\":{\"x\":1,\"extra\":2}},\"2023-11-14T22:13:20Z\",\"me\",\"Assert\"]\n";
+        let c1 =
+            "[\"c1\",{\"t\":\"At\",\"v\":{\"x\":1}},\"2023-11-14T22:13:21Z\",\"me\",\"Retract\"]\n";
+        let (content, kept) = t1_and_empty_t2();
+        let dir = tempfile::tempdir().unwrap();
+        let path = stream(&dir, &format!("{c0}{c1}{content}"));
+
+        let report = PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+
+        assert_eq!(read(&path), format!("{c0}{c1}{kept}"));
+        assert_eq!(report.plan.conflated, vec!["c1".to_owned()]);
+        assert_eq!(
+            report.first_change,
+            StreamPosition::from_offset((c0.len() + c1.len() + kept.len()) as u64)
+        );
+
+        // And a second prune agrees.
+        let again = PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        assert_eq!(again.outcome, Outcome::Unchanged);
+        assert_eq!(again.plan.conflated, vec!["c1".to_owned()]);
     }
 
     #[test]

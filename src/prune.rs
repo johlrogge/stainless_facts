@@ -102,6 +102,42 @@
 //! lines; a rule keeps every line of a value's group by returning
 //! [`Retention::AllLines`] from [`PruneRule::retention`].
 //!
+//! # The conflation guard
+//!
+//! Prune compares values with the pruner's `V`, so it is only as fine as
+//! that schema. **Prune with the newest schema.** An older one may decode
+//! two values a newer reader tells apart into the same `V`, most often
+//! because serde ignores fields it does not know: `{"x":1,"extra":2}` and
+//! `{"x":1}` both become `At { x: 1 }`. A retract of one would then seem to
+//! cancel the other, and a re-assert of one would seem redundant with the
+//! other, so the reduction would destroy a value the newer reader still
+//! sees.
+//!
+//! [`Pruner::observe_raw`] keeps the raw JSON of each value. For every live
+//! value it remembers the JSON of the assert that made it live; a redundant
+//! re-assert, or a retract that cancels the value, with different JSON
+//! marks the entity **conflated**. A conflated entity is not reduced:
+//!
+//! - if it is kept, every one of its lines is kept verbatim, and it is
+//!   listed in [`PruneReport::conflated`];
+//! - it is still decided like any other entity, by the rule, its owner or
+//!   its disposition, and dropped whole if so: dropping a whole entity
+//!   loses nothing a finer schema would have kept and this one would not;
+//! - it is never dropped as [`DropReason::Empty`], since it may only look
+//!   empty under this schema, and the rule, which cannot judge an empty
+//!   view, is not asked about such an entity: it is kept.
+//!
+//! A second prune sees the same lines and decides the same. Values whose
+//! JSON differs but which any reader treats as equal (`1` and `1.0` in a
+//! float field, say) make an entity conflated too: a false alarm that only
+//! costs a few lines. `PruneFile` (`io` feature) always observes raw
+//! JSON; [`Pruner::observe`] and [`Pruner::observe_open`] cannot check.
+//!
+//! The guard covers decoding that loses information, such as dropped
+//! unknown fields. It cannot help a reader whose identity is coarser than
+//! the pruner's (one that treats values as equal that the pruner's `V`
+//! tells apart): such a reader is never guaranteed the same view.
+//!
 //! See ADR-004 in the repository:
 //! docs/adr/004-prune-liveness-preserving-rewrite.md
 //!
@@ -145,6 +181,9 @@ use crate::live::{Asserted, Live, LiveSet, Retracted, Stamp};
 use crate::refs::{Owner, RefIndex, RefKind, RefSchema};
 use crate::{Attr, Fact, OpenFact, Operation, UnknownAttribute};
 use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
@@ -431,8 +470,12 @@ pub struct PruneReport<E> {
     /// by their first member. Their members are kept, and so is everything
     /// they own. Only with refs.
     pub cycles: Vec<Vec<E>>,
-    /// Entities whose lines were kept verbatim because the schema conflates
-    /// values. Reserved: always empty for now.
+    /// Kept entities whose lines were all kept verbatim, unreduced, because
+    /// this schema treats different raw values as one (see the
+    /// [conflation guard](mod@crate::prune#the-conflation-guard)), in plan
+    /// order. Only facts observed with [`Pruner::observe_raw`] (as
+    /// `PruneFile` does) are checked. A conflated entity
+    /// that was dropped is listed in [`dropped`](Self::dropped) only.
     pub conflated: Vec<E>,
     /// The `t` of every [`Attr::Unknown`] value observed: attributes this
     /// reader could not decode, which a reader with a newer schema might
@@ -684,6 +727,9 @@ struct Group<K> {
     last: Option<K>,
     /// Every line, for [`Retention::AllLines`].
     all: Vec<K>,
+    /// The raw JSON of the assert that made the value live, while it is,
+    /// for the conflation guard; only from [`Pruner::observe_raw`].
+    representative: Option<JsonValue>,
 }
 
 /// The positions of one entity's lines, by group id.
@@ -692,6 +738,9 @@ struct Lines<K> {
     groups: Vec<Group<K>>,
     /// The asserts seen: mirrors the `LiveSet`'s `seq` counter.
     asserts: u64,
+    /// Whether two different raw values were treated as one: see the
+    /// [conflation guard](mod@crate::prune#the-conflation-guard).
+    conflated: bool,
 }
 
 /// A value borrowed from a [`Fact`] or an [`OpenFact`].
@@ -827,14 +876,49 @@ where
             *fact.timestamp(),
             fact.source(),
             fact.operation(),
+            None,
         );
     }
 
     /// Observe the [`OpenFact`] at position `at`, in log order. An
     /// [`Attr::Unknown`] value is reduced like a known one, and its `t` is
     /// listed in [`PruneReport::unknown_tags`].
+    ///
+    /// Without the raw JSON there is no conflation guard; prefer
+    /// [`observe_raw`](Self::observe_raw) when the lines come from a stream
+    /// that newer writers may write.
     pub fn observe_open(&mut self, at: K, fact: &OpenFact<E, V, S>) {
-        let value = match fact.value() {
+        self.observe_attr(at, fact, fact.value(), None);
+    }
+
+    /// Observe a fact whose value is still raw JSON at position `at`, in log
+    /// order: decode the value as an [`Attr`], as an [`OpenFact`] would, and
+    /// observe it with the [conflation
+    /// guard](mod@crate::prune#the-conflation-guard), which compares the
+    /// raw JSON of values the schema treats as equal. This is what
+    /// `PruneFile` (`io` feature) uses.
+    ///
+    /// # Errors
+    ///
+    /// The value does not decode as an [`Attr`] (see its
+    /// [classification](Attr#classification)); nothing is observed then.
+    pub fn observe_raw(&mut self, at: K, fact: &Fact<E, JsonValue, S>) -> serde_json::Result<()>
+    where
+        V: DeserializeOwned,
+    {
+        let attr = Attr::<V>::deserialize(fact.value())?;
+        self.observe_attr(at, fact, &attr, Some(fact.value()));
+        Ok(())
+    }
+
+    fn observe_attr<T>(
+        &mut self,
+        at: K,
+        fact: &Fact<E, T, S>,
+        attr: &Attr<V>,
+        json: Option<&JsonValue>,
+    ) {
+        let value = match attr {
             Attr::Known(value) => AttrRef::Known(value),
             Attr::Unknown(unknown) => {
                 if !self.unknown_tags.contains(&unknown.t) {
@@ -850,9 +934,11 @@ where
             *fact.timestamp(),
             fact.source(),
             fact.operation(),
+            json,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn observe_parts(
         &mut self,
         at: K,
@@ -861,6 +947,7 @@ where
         timestamp: DateTime<Utc>,
         source: &S,
         operation: Operation,
+        json: Option<&JsonValue>,
     ) {
         debug_assert!(
             self.last.as_ref().is_none_or(|last| *last < at),
@@ -886,6 +973,7 @@ where
                 self.lines.push(Lines {
                     groups: Vec::new(),
                     asserts: 0,
+                    conflated: false,
                 });
                 id
             }
@@ -900,11 +988,18 @@ where
                     first: None,
                     last: None,
                     all: Vec::new(),
+                    representative: None,
                 });
                 core.values.len() - 1
             }
         };
         let group = &mut lines.groups[group_id];
+        // The conflation guard: a line the schema matches with the live
+        // value, but whose raw JSON differs from the one that made it live.
+        let differs = |group: &Group<K>| match (json, &group.representative) {
+            (Some(json), Some(representative)) => json != representative,
+            _ => false,
+        };
 
         match operation {
             Operation::Assert => {
@@ -915,8 +1010,10 @@ where
                     Asserted::New => {
                         group.first = Some(at.clone());
                         group.last = Some(at.clone());
+                        group.representative = json.cloned();
                     }
                     Asserted::Redundant => {
+                        lines.conflated |= differs(group);
                         // The set moved `last` to this assert iff it is more
                         // recent: then this line is the new L.
                         let refreshed = core
@@ -931,8 +1028,10 @@ where
             }
             Operation::Retract => {
                 if let Retracted::Cancelled(_) = core.live.retract(&group_id) {
+                    lines.conflated |= differs(group);
                     group.first = None;
                     group.last = None;
+                    group.representative = None;
                 }
             }
         }
@@ -990,6 +1089,9 @@ where
             direct[id] = match disposition {
                 Disposition::Keep => State::Keep,
                 Disposition::Drop => State::Drop(reason),
+                // Only a conflated entity has no live value here: the rule
+                // cannot judge it, so it is kept.
+                Disposition::AskRule if self.cores[id].live.is_empty() => State::Keep,
                 Disposition::AskRule => {
                     let view = EntityView {
                         core: &self.cores[id],
@@ -1068,6 +1170,7 @@ where
         let mut kept_entities = HashSet::new();
         let mut dropped = Vec::new();
         let mut dangling = Vec::new();
+        let mut conflated = Vec::new();
         for &id in &order {
             let entity = &self.entities[id];
             let core = &self.cores[id];
@@ -1089,7 +1192,14 @@ where
                 }
             }
             kept_entities.insert(entity.clone());
-            for (value, group) in core.values.iter().zip(&self.lines[id].groups) {
+            let lines = &self.lines[id];
+            if lines.conflated {
+                // The reduction is unsafe here: keep every line verbatim.
+                conflated.push(entity.clone());
+                kept.extend(lines.groups.iter().flat_map(|g| g.all.iter().cloned()));
+                continue;
+            }
+            for (value, group) in core.values.iter().zip(&lines.groups) {
                 match rule.retention(value) {
                     Retention::AllLines => kept.extend(group.all.iter().cloned()),
                     Retention::Live => {
@@ -1113,7 +1223,7 @@ where
             dropped,
             dangling,
             cycles,
-            conflated: Vec::new(),
+            conflated,
             unknown_tags: self.unknown_tags.clone(),
         };
         Plan {
@@ -1128,11 +1238,12 @@ where
     /// has no live value.
     ///
     /// F is the first line kept of a live value (L never precedes it), and
-    /// the first line of an [`Retention::AllLines`] group is kept.
+    /// the first line of an [`Retention::AllLines`] group is kept. A
+    /// conflated entity keeps all its lines, so its first line.
     fn order_key<P: PruneRule<E, V, S>>(&self, id: usize, rule: &P) -> &K {
         let core = &self.cores[id];
         let groups = &self.lines[id].groups;
-        let key = if core.live.is_empty() {
+        let key = if core.live.is_empty() || self.lines[id].conflated {
             groups.iter().filter_map(|group| group.all.first()).min()
         } else {
             core.values
@@ -1149,7 +1260,8 @@ where
 
     /// How entity `id` is decided.
     fn classify(&self, id: usize) -> Class {
-        if self.cores[id].live.is_empty() {
+        // A conflated entity may look empty only under this schema.
+        if self.cores[id].live.is_empty() && !self.lines[id].conflated {
             return Class::Empty;
         }
         let entity = &self.entities[id];
@@ -1739,16 +1851,155 @@ mod tests {
         assert_eq!(asked, vec![1, 2]);
     }
 
+    mod conflation {
+        use super::*;
+        use serde::{Deserialize, Serialize};
+
+        /// A schema that has not heard of the `extra` field a newer writer
+        /// adds, and ignores it.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(tag = "t", content = "v")]
+        enum Cue {
+            At { x: u8 },
+        }
+
+        type Raw = Fact<u8, JsonValue, u8>;
+        type CView<'a> = EntityView<'a, Cue, u8>;
+        type CCtx<'a> = Context<'a, u8, Cue, u8>;
+
+        fn cue(x: u8, extra: Option<u8>) -> JsonValue {
+            match extra {
+                None => json!({"t": "At", "v": {"x": x}}),
+                Some(extra) => json!({"t": "At", "v": {"x": x, "extra": extra}}),
+            }
+        }
+
+        fn ra(e: u8, v: JsonValue, at: i64) -> Raw {
+            Fact::new(e, v, t(at), 0, Operation::Assert)
+        }
+
+        fn rr(e: u8, v: JsonValue, at: i64) -> Raw {
+            Fact::new(e, v, t(at), 0, Operation::Retract)
+        }
+
+        /// Plan raw facts with a rule that keeps everything if `keep`:
+        /// the kept indices, the report, and whom the rule was asked about.
+        fn plan_raw(facts: &[Raw], keep: bool) -> (Vec<usize>, PruneReport<u8>, Vec<u8>) {
+            let mut pruner = Pruner::new();
+            for (i, fact) in facts.iter().enumerate() {
+                pruner.observe_raw(i, fact).unwrap();
+            }
+            let mut asked = Vec::new();
+            let plan = pruner.plan(|e: &u8, view: &CView<'_>, _: &CCtx<'_>| {
+                assert!(!view.is_empty(), "asked about empty entity {e}");
+                asked.push(*e);
+                if keep {
+                    Verdict::Keep
+                } else {
+                    Verdict::Drop
+                }
+            });
+            (plan.kept().to_vec(), plan.into_report(), asked)
+        }
+
+        #[test]
+        fn a_retract_equal_only_under_the_old_schema_keeps_the_entity_verbatim() {
+            // A newer reader sees {x:1, extra:2} still live.
+            let facts = vec![ra(1, cue(1, Some(2)), 0), rr(1, cue(1, None), 1)];
+            let (kept, report, asked) = plan_raw(&facts, true);
+            assert_eq!(kept, vec![0, 1]);
+            assert_eq!(report.conflated, vec![1]);
+            assert!(report.dropped.is_empty());
+            // Empty under the old schema: the rule cannot judge it.
+            assert!(asked.is_empty());
+        }
+
+        /// 1 re-asserts with another extra field; 2 re-asserts the same JSON.
+        fn redundant() -> Vec<Raw> {
+            vec![
+                ra(1, cue(1, Some(2)), 0),
+                ra(1, cue(1, Some(3)), 1),
+                ra(2, cue(5, Some(0)), 5),
+                ra(2, cue(5, Some(0)), 1),
+            ]
+        }
+
+        #[test]
+        fn a_redundant_reassert_with_another_extra_field_conflates_only_its_entity() {
+            let (kept, report, asked) = plan_raw(&redundant(), true);
+            // 2's backdated re-assert is reduced away as usual.
+            assert_eq!(kept, vec![0, 1, 2]);
+            assert_eq!(report.conflated, vec![1]);
+            assert_eq!(asked, vec![1, 2]);
+        }
+
+        #[test]
+        fn identical_json_is_not_conflated_and_is_reduced() {
+            let facts = vec![
+                ra(1, cue(1, Some(2)), 5),
+                ra(1, cue(1, Some(2)), 1),
+                // A no-op retract, whatever its JSON.
+                rr(1, cue(2, Some(0)), 2),
+                ra(1, cue(3, None), 3),
+                rr(1, cue(3, None), 4),
+            ];
+            let (kept, report, _) = plan_raw(&facts, true);
+            assert_eq!(kept, vec![0]);
+            assert!(report.conflated.is_empty());
+        }
+
+        #[test]
+        fn a_reprune_keeps_a_conflated_entity_and_decides_the_same() {
+            let facts = redundant();
+            let (kept, first, _) = plan_raw(&facts, true);
+            let out: Vec<Raw> = kept.iter().map(|&i| facts[i].clone()).collect();
+            let (again, second, _) = plan_raw(&out, true);
+            assert_eq!(again, (0..out.len()).collect::<Vec<_>>());
+            assert_eq!(second.conflated, first.conflated);
+            assert!(second.dropped.is_empty());
+        }
+
+        #[test]
+        fn a_conflated_entity_the_rule_drops_is_dropped_whole() {
+            let (kept, report, _) = plan_raw(&redundant(), false);
+            assert!(kept.is_empty());
+            assert_eq!(
+                report.dropped,
+                vec![(1, DropReason::Rule), (2, DropReason::Rule)]
+            );
+            assert!(report.conflated.is_empty());
+        }
+
+        #[test]
+        fn observe_raw_rejects_a_malformed_attribute_and_lists_unknown_tags() {
+            let mut pruner = Pruner::<u8, Cue, u8, usize>::new();
+            assert!(pruner.observe_raw(0, &ra(1, json!(5), 0)).is_err());
+            pruner
+                .observe_raw(1, &ra(1, json!({"t": "Rating", "v": 5}), 0))
+                .unwrap();
+            let report = pruner
+                .plan(|_: &u8, _: &CView<'_>, _: &CCtx<'_>| Verdict::Keep)
+                .into_report();
+            assert_eq!(report.unknown_tags, BTreeSet::from(["Rating".to_owned()]));
+            // The malformed line was not observed.
+            assert_eq!(report.lines, 1);
+        }
+    }
+
     mod with_refs {
         use super::*;
+        use serde::{Deserialize, Serialize};
 
-        /// Data, a component ref, a plain ref and a pinning plain ref.
-        #[derive(Debug, Clone, PartialEq, Eq)]
+        /// Data, a component ref, a plain ref, a pinning plain ref, and a
+        /// struct whose schema ignores the fields it does not know.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(tag = "t", content = "v")]
         pub(in super::super) enum Val {
             N(u8),
             Part(u8),
             Link(u8),
             Pin(u8),
+            S { x: u8 },
         }
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1764,7 +2015,7 @@ mod tests {
 
             fn ref_target(&self) -> Option<(RAttr, &u8)> {
                 match self {
-                    Val::N(_) => None,
+                    Val::N(_) | Val::S { .. } => None,
                     Val::Part(e) => Some((RAttr::Part, e)),
                     Val::Link(e) => Some((RAttr::Link, e)),
                     Val::Pin(e) => Some((RAttr::Pin, e)),
@@ -2131,6 +2382,9 @@ mod tests {
         const SOURCES: u8 = 3;
 
         type A = Attr<Val>;
+        /// A fact as written: its value is raw JSON, which a newer writer
+        /// may have given fields this schema ignores.
+        type R = Fact<u8, JsonValue, u8>;
 
         fn unknown(v: JsonValue) -> A {
             Attr::Unknown(UnknownAttribute {
@@ -2140,7 +2394,8 @@ mod tests {
         }
 
         /// Two data values, two unknown ones that differ only in JSON `1`
-        /// against `1.0`, a component ref, a plain ref and a pinning ref.
+        /// against `1.0`, a component ref, a plain ref, a pinning ref and a
+        /// struct.
         fn value(kind: u8, target: u8) -> A {
             match kind {
                 0 | 1 => Attr::Known(Val::N(kind)),
@@ -2148,17 +2403,29 @@ mod tests {
                 3 => unknown(json!(1.0)),
                 4 => Attr::Known(Val::Part(target)),
                 5 => Attr::Known(Val::Link(target)),
-                _ => Attr::Known(Val::Pin(target)),
+                6 => Attr::Known(Val::Pin(target)),
+                _ => Attr::Known(Val::S { x: target % 2 }),
             }
         }
 
-        fn facts() -> impl Strategy<Value = Vec<F>> {
+        /// The JSON of `value(kind, target)`, a struct sometimes with an
+        /// `extra` field this schema ignores.
+        fn raw_value(kind: u8, target: u8, extra: Option<u8>) -> JsonValue {
+            let mut json = serde_json::to_value(value(kind, target)).unwrap();
+            if let (Some(extra), Some(fields)) = (extra, json["v"].as_object_mut()) {
+                fields.insert("extra".to_owned(), json!(extra));
+            }
+            json
+        }
+
+        fn facts() -> impl Strategy<Value = Vec<R>> {
             let kind = prop_oneof![
                 3 => 0..2u8,
                 2 => 2..4u8,
                 3 => Just(4u8),
                 1 => Just(5u8),
                 1 => Just(6u8),
+                2 => Just(7u8),
             ];
             prop::collection::vec(
                 (
@@ -2169,17 +2436,64 @@ mod tests {
                     // Few timestamps, so ties and backdating are common.
                     0..3i64,
                     0..SOURCES,
+                    prop::option::of(0..2u8),
                 )
-                    .prop_map(|(assert, e, kind, target, at, by)| {
+                    .prop_map(|(assert, e, kind, target, at, by, extra)| {
                         let op = if assert {
                             Operation::Assert
                         } else {
                             Operation::Retract
                         };
-                        Fact::new(e, value(kind, target), t(at), by, op)
+                        Fact::new(e, raw_value(kind, target, extra), t(at), by, op)
                     }),
                 0..40,
             )
+        }
+
+        /// The facts as this schema reads them.
+        fn open(raw: &[R]) -> Vec<F> {
+            raw.iter()
+                .map(|f| {
+                    let value = A::deserialize(f.value()).unwrap();
+                    Fact::new(
+                        *f.entity(),
+                        value,
+                        *f.timestamp(),
+                        *f.source(),
+                        f.operation(),
+                    )
+                })
+                .collect()
+        }
+
+        /// The model of the conflation guard: the entities where a line
+        /// this schema matches with a live value has other JSON than the
+        /// assert that made it live.
+        fn conflated(raw: &[R]) -> BTreeSet<u8> {
+            let facts = open(raw);
+            // (entity, value) -> the JSON that made it live, while it is.
+            let mut live: Vec<((u8, A), JsonValue)> = Vec::new();
+            let mut out = BTreeSet::new();
+            for (fact, raw) in facts.iter().zip(raw) {
+                let key = (*fact.entity(), fact.value().clone());
+                let slot = live.iter().position(|(k, _)| *k == key);
+                match (fact.operation(), slot) {
+                    (Operation::Assert, None) => live.push((key, raw.value().clone())),
+                    (Operation::Assert, Some(i)) => {
+                        if live[i].1 != *raw.value() {
+                            out.insert(*fact.entity());
+                        }
+                    }
+                    (Operation::Retract, Some(i)) => {
+                        if live[i].1 != *raw.value() {
+                            out.insert(*fact.entity());
+                        }
+                        live.remove(i);
+                    }
+                    (Operation::Retract, None) => {}
+                }
+            }
+            out
         }
 
         /// The ref policy of a run: `Pin` always pins.
@@ -2228,15 +2542,17 @@ mod tests {
         /// The projection of a set of live values that ignores `seq`: each
         /// value with its `first.at`, `last.at` and source in first-assert
         /// order, and the relative order of every first and last stamp.
-        type Proj = (Vec<(A, DateTime<Utc>, DateTime<Utc>, u8)>, Vec<(A, bool)>);
+        type Proj<T = A> = (Vec<(T, DateTime<Utc>, DateTime<Utc>, u8)>, Vec<(T, bool)>);
 
-        fn proj<'a>(items: impl Iterator<Item = (&'a A, Stamp, Stamp, u8)>) -> Proj {
+        fn proj<'a, T: Clone + 'a>(
+            items: impl Iterator<Item = (&'a T, Stamp, Stamp, u8)>,
+        ) -> Proj<T> {
             let items: Vec<_> = items.collect();
             let values = items
                 .iter()
                 .map(|(v, first, last, by)| ((*v).clone(), first.at, last.at, *by))
                 .collect();
-            let mut order: Vec<(Stamp, bool, A)> = items
+            let mut order: Vec<(Stamp, bool, T)> = items
                 .iter()
                 .flat_map(|(v, first, last, _)| {
                     [(*first, false, (*v).clone()), (*last, true, (*v).clone())]
@@ -2264,6 +2580,25 @@ mod tests {
                 .map(|(key, set)| {
                     let p = proj(set.iter().map(|l| (&l.value, l.first, l.last, l.source)));
                     (key, p)
+                })
+                .collect()
+        }
+
+        /// Re-fold the raw facts with the raw JSON as the identity, as a
+        /// reader with a finer schema would, and project the non-empty
+        /// entities.
+        fn refold_json(raw: &[R]) -> BTreeMap<u8, Proj<JsonValue>> {
+            let mut sets: BTreeMap<u8, LiveSet<JsonValue, u8>> = BTreeMap::new();
+            for fact in raw {
+                sets.entry(*fact.entity()).or_default().apply(fact);
+            }
+            sets.into_iter()
+                .filter(|(_, set)| !set.is_empty())
+                .map(|(e, set)| {
+                    (
+                        e,
+                        proj(set.iter().map(|l| (&l.value, l.first, l.last, l.source))),
+                    )
                 })
                 .collect()
         }
@@ -2327,27 +2662,36 @@ mod tests {
             }
         }
 
-        /// Plan and prune `facts`: the kept indices, the kept facts and the
-        /// report. `rule` records what it was asked by the prune.
-        fn run(facts: &[F], rule: &mut Rule, cfg: Cfg) -> (Vec<usize>, Vec<F>, PruneReport<u8>) {
+        /// Plan the raw facts with the guard: the kept indices, the kept
+        /// raw facts and the report. `rule` records what it was asked.
+        ///
+        /// Where nothing is conflated, the slice convenience over the
+        /// decoded facts (no guard) must agree, returning the input facts.
+        fn run(raw: &[R], rule: &mut Rule, cfg: Cfg) -> (Vec<usize>, Vec<R>, PruneReport<u8>) {
             let mut pruner = Pruner::with_refs(policy(cfg));
-            for (i, fact) in facts.iter().enumerate() {
-                pruner.observe_open(i, fact);
+            for (i, fact) in raw.iter().enumerate() {
+                pruner.observe_raw(i, fact).unwrap();
             }
-            let plan = pruner.plan(&mut rule.clone());
-            let (out, report) = prune_with_refs(facts, policy(cfg), rule);
-            assert_eq!(plan.report(), &report);
+            let plan = pruner.plan(&mut *rule);
             let indices = plan.kept().to_vec();
-            let out: Vec<&F> = out.collect();
-            assert_eq!(out.len(), indices.len());
-            for (fact, &i) in out.iter().zip(&indices) {
-                assert!(std::ptr::eq(*fact, &facts[i]), "not the input fact {i}");
+            let report = plan.into_report();
+
+            if conflated(raw).is_empty() {
+                let facts = open(raw);
+                let (out, plain) = prune_with_refs(&facts, policy(cfg), &mut rule.clone());
+                assert_eq!(plain, report);
+                let out: Vec<&F> = out.collect();
+                assert_eq!(out.len(), indices.len());
+                for (fact, &i) in out.iter().zip(&indices) {
+                    assert!(std::ptr::eq(*fact, &facts[i]), "not the input fact {i}");
+                }
             }
-            (indices, out.into_iter().cloned().collect(), report)
+            let out = indices.iter().map(|&i| raw[i].clone()).collect();
+            (indices, out, report)
         }
 
         /// The kept entities: observed, and not dropped.
-        fn kept_set(facts: &[F], report: &PruneReport<u8>) -> BTreeSet<u8> {
+        fn kept_set(facts: &[R], report: &PruneReport<u8>) -> BTreeSet<u8> {
             let dropped: BTreeSet<u8> = report.dropped.iter().map(|(e, _)| *e).collect();
             facts
                 .iter()
@@ -2357,10 +2701,17 @@ mod tests {
         }
 
         /// The reference model of the kept indices given the kept entities,
-        /// from log positions rather than by replay.
-        fn model(facts: &[F], kept: &BTreeSet<u8>, all_lines: bool) -> Vec<usize> {
+        /// from log positions rather than by replay. A conflated entity
+        /// keeps every line.
+        fn model(raw: &[R], kept: &BTreeSet<u8>, all_lines: bool) -> Vec<usize> {
+            let facts = open(raw);
+            let conflated = conflated(raw);
             let mut out = Vec::new();
             for &e in kept {
+                if conflated.contains(&e) {
+                    out.extend((0..facts.len()).filter(|&i| *facts[i].entity() == e));
+                    continue;
+                }
                 let mut values: Vec<&A> = Vec::new();
                 for fact in facts.iter().filter(|f| *f.entity() == e) {
                     if !values.contains(&fact.value()) {
@@ -2397,23 +2748,25 @@ mod tests {
             out
         }
 
-        fn has_pins(facts: &[F]) -> bool {
-            facts
+        fn has_pins(raw: &[R]) -> bool {
+            open(raw)
                 .iter()
                 .any(|f| matches!(f.value(), Attr::Known(Val::Pin(_))))
         }
 
-        fn ref_index(facts: &[F]) -> RefIndex<u8, Val> {
+        fn ref_index(raw: &[R]) -> RefIndex<u8, Val> {
             let mut refs = RefIndex::new();
-            for fact in facts {
-                refs.observe_open(fact);
+            for fact in open(raw) {
+                refs.observe_open(&fact);
             }
             refs
         }
 
         proptest! {
             /// Law 1: kept entities re-fold to the same projections, per
-            /// entity and per bucket of a function of the whole value.
+            /// entity and per bucket of a function of the whole value, and
+            /// also with the raw JSON as the identity (as a reader whose
+            /// schema knows the extra fields would): the conflation guard.
             #[test]
             fn law1_refold_equivalence(
                 facts in facts(),
@@ -2423,15 +2776,24 @@ mod tests {
             ) {
                 let (_, out, report) = run(&facts, &mut Rule::new(dropped, all_lines), cfg);
                 let kept = kept_set(&facts, &report);
-                let live = live(&facts);
-                prop_assert!(kept.iter().all(|e| live.contains_key(e)));
+                let conflated = conflated(&facts);
+                let live = live(&open(&facts));
+                prop_assert!(kept.iter().all(|e| live.contains_key(e) || conflated.contains(e)));
                 for bucket in [whole as fn(&A) -> u8, bucketed] {
-                    let input: BTreeMap<_, _> = refold(&facts, bucket)
+                    let input: BTreeMap<_, _> = refold(&open(&facts), bucket)
                         .into_iter()
                         .filter(|((e, _), _)| kept.contains(e))
                         .collect();
-                    prop_assert_eq!(&refold(&out, bucket), &input);
+                    prop_assert_eq!(&refold(&open(&out), bucket), &input);
                 }
+                let input: BTreeMap<_, _> = refold_json(&facts)
+                    .into_iter()
+                    .filter(|(e, _)| kept.contains(e))
+                    .collect();
+                prop_assert_eq!(&refold_json(&out), &input);
+                let listed: BTreeSet<u8> = report.conflated.iter().copied().collect();
+                prop_assert_eq!(listed.len(), report.conflated.len());
+                prop_assert_eq!(listed, &conflated & &kept);
                 prop_assert_eq!(report.kept_entities, kept.len());
                 prop_assert_eq!(report.lines, facts.len());
                 prop_assert_eq!(report.kept_lines, out.len());
@@ -2457,10 +2819,12 @@ mod tests {
                 // reached through an owner the first prune dropped is no
                 // longer reached in the output, so it is reported there.
                 prop_assert_eq!(report.kept_entities, first.kept_entities);
+                prop_assert_eq!(report.conflated, first.conflated);
             }
 
             /// Law 3: the output is exactly F and L of every live value on
-            /// kept entities, and never a retract.
+            /// kept entities, and never a retract, except on conflated
+            /// entities, which keep every line.
             #[test]
             fn law3_minimality(
                 facts in facts(),
@@ -2470,10 +2834,15 @@ mod tests {
                 let (indices, out, report) = run(&facts, &mut Rule::new(dropped, false), cfg);
                 let kept = kept_set(&facts, &report);
                 prop_assert_eq!(&indices, &model(&facts, &kept, false));
-                prop_assert!(out.iter().all(|f| f.operation() == Operation::Assert));
+                let conflated = conflated(&facts);
+                let reduced: Vec<R> = out
+                    .into_iter()
+                    .filter(|f| !conflated.contains(f.entity()))
+                    .collect();
+                prop_assert!(reduced.iter().all(|f| f.operation() == Operation::Assert));
                 // At most two lines per live value.
-                let live: usize = refold(&out, whole).values().map(|p| p.0.len()).sum();
-                prop_assert!(out.len() <= 2 * live);
+                let live: usize = refold(&open(&reduced), whole).values().map(|p| p.0.len()).sum();
+                prop_assert!(reduced.len() <= 2 * live);
             }
 
             /// Law 4: the output is a subsequence of the input.
@@ -2500,11 +2869,11 @@ mod tests {
                 let (indices, out, report) = run(&facts, &mut Rule::new(dropped, true), cfg);
                 let kept = kept_set(&facts, &report);
                 prop_assert_eq!(&indices, &model(&facts, &kept, true));
-                let sections = |fs: &[F]| -> Vec<F> {
-                    fs.iter()
+                let sections = |fs: &[R]| -> Vec<F> {
+                    open(fs)
+                        .into_iter()
                         .filter(|f| matches!(f.value(), Attr::Unknown(_)))
                         .filter(|f| kept.contains(f.entity()))
-                        .cloned()
                         .collect()
                 };
                 prop_assert_eq!(sections(&out), sections(&facts));
@@ -2559,14 +2928,21 @@ mod tests {
                 let mut rule = Rule::new(dropped, false);
                 let (_, _, report) = run(&facts, &mut rule, cfg);
                 let kept = kept_set(&facts, &report);
-                let live = live(&facts);
+                let live = live(&open(&facts));
+                let conflated = conflated(&facts);
                 let refs = ref_index(&facts);
                 let asked: BTreeSet<u8> = rule.asked.iter().map(|(e, _)| *e).collect();
                 prop_assert_eq!(asked.len(), rule.asked.len(), "asked twice");
+                // Live values of a kept entity (a conflated one may have none).
+                let live_of = |k: &u8| live.get(k).into_iter().flatten();
                 let pinned = |t: u8| {
                     kept.iter()
-                        .any(|k| live[k].contains(&Attr::Known(Val::Pin(t))))
+                        .any(|k| live_of(k).any(|v| *v == Attr::Known(Val::Pin(t))))
                 };
+                // An entity empty only under this schema cannot be judged.
+                for e in conflated.iter().filter(|e| !live.contains_key(e)) {
+                    prop_assert!(!asked.contains(e), "asked about conflated empty {}", e);
+                }
 
                 for &e in live.keys() {
                     let owner = refs.owner(&e);
@@ -2593,7 +2969,7 @@ mod tests {
                 for (e, reason) in &report.dropped {
                     let owner = refs.owner(e);
                     let ok = match reason {
-                        DropReason::Empty => !live.contains_key(e),
+                        DropReason::Empty => !live.contains_key(e) && !conflated.contains(e),
                         DropReason::Rule => asked.contains(e) && dropped[usize::from(*e)],
                         DropReason::Owner(p) => match &owner {
                             Owner::One(o) => *o == p,
@@ -2615,10 +2991,12 @@ mod tests {
 
                 let mut expected = Vec::new();
                 for k in &kept {
-                    for value in &live[k] {
+                    for value in live_of(k) {
                         let Attr::Known(v) = value else { continue };
                         let Some((attr, to)) = v.ref_target() else { continue };
-                        if live.contains_key(to) && !kept.contains(to) {
+                        // A conflated target may be live for a newer reader.
+                        let had_data = live.contains_key(to) || conflated.contains(to);
+                        if had_data && !kept.contains(to) {
                             expected.push((*k, *to, Val::kind(attr) == RefKind::Component));
                         }
                     }
