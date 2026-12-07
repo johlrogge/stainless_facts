@@ -24,6 +24,8 @@ Facts are aggregated into useful data structures using the `FactAggregator` trai
 - **Zero-Copy Capable**: Builder pattern for efficient aggregation with `Buildable` trait
 - **I/O Support** (optional, `io` feature): Thread-safe fact storage with `FactStore`
 - **Entity Index** (optional, `index` feature): Read one entity's facts without scanning the stream
+- **Pruning**: Compact a stream to what is still live, by a rule you choose (planner in core, file rewrite with `io`); see [Pruning](#pruning)
+- **Entity Folding**: Read several entities as one (a re-hashed file, a duplicate identity) through a plain ref fact, as a view; nothing is rewritten and retracting the edge un-folds; see [Entity folding](#entity-folding)
 - **Incremental Sync**: Efficiently iterate from any timestamp for distributed systems
 - **Async Support** (optional, `tokio` feature): Tokio-based async readers/writers
 - **Schema Evolution**: Graceful handling of unknown attributes
@@ -304,8 +306,9 @@ Reads never block writes:
 - Readers take no locks and yield only complete (newline-terminated) lines, so a line still being appended is left for the next read
 - Writers take an exclusive file lock for the duration of each write and release it afterwards
 - `FactStore` also holds a mutex around appends, so the timestamp-ordering check and the write are atomic across threads
-- A write waits up to 5 s (`DEFAULT_LOCK_TIMEOUT`) for the lock before failing; change it with `FactStore::with_lock_timeout(Duration)` and read it with `lock_timeout()`
+- A write waits up to 5 s (`DEFAULT_LOCK_TIMEOUT`) in total for the lock before failing, including any reopens of a replaced stream; change it with `FactStore::with_lock_timeout(Duration)` and read it with `lock_timeout()`
 - Windows caveat: file locks there are mandatory (`LockFileEx`), so a read that overlaps a write can block or fail; on Unix they are advisory and readers are never blocked
+- Replaced streams: the lock belongs to the open file, and a rewrite that renames a new file over the stream's path replaces that file. On Unix, writers check under the lock that their open file is still the one at the path, and reopen and retry if not, so appends land in the new file rather than the unlinked old one. A rewriter must take the stream's exclusive lock, check that its open file is still the file at the path, and keep the lock until after the rename; otherwise a write can land on the unlinked file. A deleted stream is not recreated by a long-lived writer: its write fails with `WriteError::Replaced` and writes nothing. Readers keep reading the file they opened; a tailing reader can call `is_replaced()` and reopen (from the start: old positions do not carry over). Replacement is not detected on other platforms, so there replace a stream only while no writer or reader has it open
 
 ### Timestamp Ordering
 
@@ -493,7 +496,7 @@ A retract is matched by value, never by timestamp or source. The rule (see [ADR-
 > - A fact's timestamp and source describe *that line*: when it was recorded and by whom. On a Retract they describe the retraction, never the assertion it cancels. They are never part of matching.
 > - `V`'s `Eq` is the retract identity, so it must be structural. Payloads that aren't `Eq` (e.g. floats with NaN) are unsuitable for retractable attributes. For unknown attributes, identity is `UnknownAttribute` equality (`t` plus JSON `v`). Note that JSON `1` and `1.0` differ.
 
-The `retracted_by` parameter of `FactAggregator::retract` is the provenance of the retraction, not a match key. The folds only dispatch facts to your aggregator and do not enforce the rule; your `retract` implements it (a reference implementation, `LiveSet`, is planned for 0.4.0).
+The `retracted_by` parameter of `FactAggregator::retract` is the provenance of the retraction, not a match key. The folds only dispatch facts to your aggregator and do not enforce the rule; your `retract` implements it, or delegates to `LiveSet` (see [Fold strategies](#fold-strategies)).
 
 ### Alignment with Datomic
 
@@ -516,6 +519,46 @@ enum MusicValue {
 ```
 
 Domain time (`started_at`) lives in the value; the fact's timestamp is record time. Retracting that exact value removes that one play, and a UI can list the live values, each carrying its id. Use a separate entity (`Play(id)` with its own attributes) only when a play has several independently retractable attributes.
+
+## Fold strategies
+
+The `live` module implements the retraction rule for you. `LiveSet<V, S>` holds the live values of one attribute on one entity, each with the stamp of its first and latest assert and the source of the latest. It needs only `V: Eq`, so float payloads (with a hand-written `Eq`) and `Attr`/`UnknownAttribute` work. Three thin views pick what an aggregate reads:
+
+- `LatestWins`: a scalar; `current()` is the most recently asserted live value.
+- `EarliestWins`: a scalar; `current()` is the first asserted live value.
+- `Union`: a multi-valued attribute; `values()` lists every live value in first-assert order.
+
+Feed each set from your aggregator's `apply` (it needs the timestamp), routing each attribute to its set with `update`, and use `is_empty()` for `is_retired`:
+
+```rust,ignore
+#[derive(Default)]
+struct Track {
+    bpm: LatestWins<u16, String>,
+    tags: Union<String, String>,
+}
+
+impl FactAggregator<TrackId, MusicValue, String> for Track {
+    fn apply(&mut self, fact: &Fact<TrackId, MusicValue, String>) {
+        let (op, at, by) = (fact.operation(), *fact.timestamp(), fact.source());
+        match fact.value() {
+            MusicValue::Bpm(bpm) => { self.bpm.update(op, bpm, at, by); }
+            MusicValue::Tag(tag) => { self.tags.update(op, tag, at, by); }
+        }
+    }
+    fn assert(&mut self, _: &MusicValue, _: &String) { unreachable!("apply handles every fact") }
+    fn retract(&mut self, _: &MusicValue, _: &String) { unreachable!("apply handles every fact") }
+    fn is_retired(&self) -> bool { self.bpm.is_empty() && self.tags.is_empty() }
+}
+```
+
+With Bpm 120 (t1, scanner), Bpm 130 (t2, user), Bpm 120 (t3, user), `bpm.current()` is 120: the re-assert of 120 adds no copy but makes it current again. Retracting 120 then falls back to 130.
+
+- A retract matches on value only; its timestamp and source are never compared. A retract of a value that is not live is a no-op.
+- A redundant re-assert adds no copy. It refreshes the value's latest stamp and source if it is more recent, and always keeps its first stamp, so a backdated re-assert changes nothing.
+- Recency is by timestamp, then by the set's own assert counter, so ties on equal timestamps go by log order. That order is fold-local: two folds agree on it if their sets saw the same-timestamp asserts in the same relative order, as byte-identical replicas do.
+- Live sets grow until old values are retracted. To replace a value, write `Retract(old)` and `Assert(new)` in one batch.
+
+The sets are `Serialize`/`Deserialize`, assert counter included, so a checkpointed fold resumes exactly. The `live` module docs have a complete, tested aggregator example.
 
 ## Sub-entities (component refs)
 
@@ -617,6 +660,335 @@ Before each use the index checks that the stream still extends what it indexed: 
 `update` works in memory and only scans what was appended, so a long-running process (a node) can keep the `EntityIndex` in memory and call `update(store.path())` per request. A short-lived CLI benefits from the sidecar: `open_or_build` loads it, scans only the new tail, and saves it atomically. `FactStore` does not maintain the index on append.
 
 The index does blocking file I/O. From async code, call it inside `tokio::task::spawn_blocking`.
+
+## Pruning
+
+Streams are append-only, so an ephemeral log (play events, browse history) grows forever. **Prune** rewrites the stream to what is still needed. It is a *liveness-preserving rewrite*: for every entity you keep, the [ADR-001](docs/adr/001-retraction-identity-and-occurrence-modelling.md) view (live values, their first and latest timestamps, sources and order) is unchanged. It is not Datomic excision: it drops by liveness and by a rule you supply, not by attribute, it keeps dangling refs (below), and it writes no audit fact. History is lost, irrevocably. See [ADR-004](docs/adr/004-prune-liveness-preserving-rewrite.md).
+
+What a prune does, per entity:
+
+- An entity with no live value is dropped (`DropReason::Empty`); the rule is not asked.
+- For every other entity (for every *root*, with refs), your rule says `Verdict::Keep` or `Verdict::Drop`. Drop removes every line of the entity.
+- A kept entity keeps, per live value, two lines: the assert that made it live (first) and the most recent assert (latest). Retracts and values that are no longer live go.
+
+The planner is in core (`prune`, `Pruner`); rewriting a file needs the `io` feature (`PruneFile`, `FactStore::prune`).
+
+### A first prune
+
+The rule is a pure predicate over the folded view of one entity. Wrap the closure in `rule` (or `by_view`, if you ignore the context) so its parameter types are inferred. Compute a cut-off before the call and move it into the rule; the rule should not read the clock.
+
+```rust
+use stainless_facts::{rule, FactStore, Outcome, Verdict};
+
+// `Value` must derive `Eq`; entities here are `String`s.
+let store: FactStore<String, Value, String> = FactStore::open_or_create("explore.facts")?;
+
+let cut_off = chrono::Utc::now() - chrono::Duration::days(90);
+let report = store.prune(rule(|_entity, view, _ctx| match view.latest() {
+    Some(live) if live.last.at >= cut_off => Verdict::Keep,
+    _ => Verdict::Drop,
+}))?;
+
+assert!(matches!(report.outcome, Outcome::Rewritten | Outcome::Unchanged));
+println!("{} -> {} lines", report.plan.lines, report.plan.kept_lines);
+```
+
+**The rule must not call back into the store.** `FactStore::prune` holds the store's append mutex, which is not reentrant: calling `append` or `latest_timestamp` from the rule deadlocks. This is why the cut-off is computed first.
+
+Appends through the store wait for the prune, and writers elsewhere may fail with `LockTimeout` while it runs. From async code, run the prune in `tokio::task::spawn_blocking`.
+
+For a file you have no store for, or for more options, use `PruneFile`. `PruneFile::new(path)` is typed by the stream's entity, value and source:
+
+```rust
+use stainless_facts::{rule, PruneFile, Unreadable, Verdict};
+
+let report = PruneFile::<String, Value, String>::new("explore.facts")
+    .lock_timeout(std::time::Duration::from_secs(30))
+    .unreadable(Unreadable::Keep)               // default: Fail
+    .approve(|plan| plan.conflated.is_empty())  // look before anything is written
+    .run(rule(|_, view, _| match view.latest() {
+        Some(live) if live.last.at >= cut_off => Verdict::Keep,
+        _ => Verdict::Drop,
+    }))?;
+```
+
+`approve` is called under the lock with the plan; returning `false` fails the run with `PruneError::NotApproved` and leaves the stream as it was. For a slice of facts in memory, `prune(&facts, rule)` and `prune_with_refs(&facts, policy, rule)` return the kept facts and the report.
+
+### Dry run
+
+`dry_run` plans without writing, and returns the `PruneReport`. It takes no lock, so writers are never blocked, and an unterminated last line (perhaps a write in progress) is ignored. It does not call `approve`.
+
+```rust
+let plan = PruneFile::<String, Value, String>::new("explore.facts")
+    .dry_run(rule(|_, view, _| match view.latest() {
+        Some(live) if live.last.at >= cut_off => Verdict::Keep,
+        _ => Verdict::Drop,
+    }))?;
+println!("would drop {} of {} lines", plan.dropped_lines, plan.lines);
+```
+
+### Reading the report
+
+`PruneReport` (`run` returns it as `report.plan`, inside a `FilePruneReport`) says exactly what happened:
+
+- `lines`, `kept_lines`, `dropped_lines`, `kept_entities`: the counts.
+- `dropped`: every dropped entity with a `DropReason`, in the order the rule was asked: `Empty` (no live value), `Rule`, `Owner(parent)` (its owner was dropped), `Orphan` and `Conflicted` (by your `RefPolicy`). Match it with a wildcard arm, as the enum is `#[non_exhaustive]`.
+- `dangling`: live refs on a kept entity whose target was dropped. **They are kept, and reported**, not removed as Datomic excision would: removing the ref would change the kept entity's view. Retract them yourself if you want them gone. A ref to an entity that was already empty is not listed.
+- `cycles`: component cycles that no root reaches. Their members are kept, with everything they own.
+- `conflated`: kept entities whose lines were all kept verbatim, because this schema cannot tell some of their values apart (see below).
+- `unknown_tags`: attributes this reader decoded as `Attr::Unknown`.
+
+`FilePruneReport` adds `outcome` (`Rewritten`, or `Unchanged` when nothing would be dropped: the file is not touched), `old_len`, `new_len`, `first_change` and `unreadable_kept`.
+
+```rust
+for (entity, reason) in &plan.dropped {
+    match reason {
+        DropReason::Owner(parent) => println!("{entity:?} went with {parent:?}"),
+        other => println!("{entity:?}: {other:?}"),
+    }
+}
+for d in &plan.dangling {
+    println!("{:?} still points at dropped {:?}", d.from, d.to);
+}
+```
+
+### Component refs and pins
+
+Without refs, every entity is a root. With refs (`PruneFile::with_refs(policy)`, `Pruner::with_refs`, `FactStore::prune_with_refs(policy, rule)`; the value type implements `RefSchema`, see [Sub-entities](#sub-entities-component-refs)), ownership decides the rest, as in Datomic where excising an entity takes its components:
+
+- An owned entity follows its owner and the rule is not asked. The cascade is transitive: dropping a track drops its cue positions and what they own.
+- An entity with several owners (`Owner::Conflicted`) and an orphan that should have an owner (`expects_owner`) get a `Disposition`: `Keep` (the default), `Drop` or `AskRule`. A conflicted entity that is kept still goes once all its owners are dropped.
+- Any other orphan is a root, and the rule decides.
+- **Pins** keep a target whatever else would drop it: a live ref with a pinning attribute, on a kept entity, keeps its target and what the target owns. Plain refs never cascade or pin.
+
+```rust
+use stainless_facts::{Disposition, RefPolicy};
+
+let policy = RefPolicy::new()
+    .expects_owner(|e| matches!(e, Entity::Position(_)))  // a position without a track is an orphan
+    .orphans(Disposition::Drop)
+    .pins(|attr| matches!(attr, RefAttr::Playlist));       // a kept playlist keeps its tracks
+
+let report = PruneFile::<Entity, Value, String>::new("explore.facts")
+    .with_refs(policy)
+    .run(rule(|entity, view, _| /* decide roots only */ Verdict::Keep))?;
+```
+
+### Positions after a prune
+
+A rewrite moves lines, so byte positions held by readers change. `FilePruneReport::first_change` is the end of the identical prefix: positions at or before it are still valid, and a reader holding a later one must re-read from `StreamPosition::START`. The library cannot tell a stale position from a good one (a stale position may land on a line boundary of the new stream and silently resume somewhere else), so compare stored positions with `first_change` yourself. An `EntityIndex` notices the rewrite and rebuilds.
+
+### Concurrent writers
+
+A prune follows the rewriter protocol documented on `FactStreamWriter`: take the stream's exclusive lock, check with `same_file` that the open file is still the file at the path, copy the kept lines to a temporary file next to the stream, rename it over the stream, flush the directory, and only then release the lock. Writers that opened the old file before the rename see that it was replaced, reopen and retry (`WriteError::Replaced` if that keeps failing). The kept lines are copied byte for byte, so formatting and unknown fields survive. A crash leaves the old stream or the new one, at worst plus a stray temporary file. A symbolic link is followed: the file it points to is replaced, and the link stays.
+
+### Schema hazards
+
+Prune compares values with your `V`, so **prune with the newest schema**. An older reader may decode two values a newer one tells apart into the same `V` (serde ignores fields it does not know), and a retract of one would seem to cancel the other. `PruneFile` keeps the raw JSON, and an entity where it sees this is *conflated*: it is kept verbatim (or dropped whole), never reduced, and listed in `conflated`. Lines that do not decode fail the run by default (`PruneError::Unreadable`, nothing written); `Unreadable::Keep` copies them through, and one whose entity still decodes travels with that entity.
+
+### Recipe: compacting an explore log
+
+An explore log records what was browsed or played, per track. Keep what was touched recently and drop the rest. Model "last played" as one value that you replace, so the log holds a retract and an assert per update, which prune compacts away:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v")]
+enum Value {
+    LastPlayed(DateTime<Utc>),
+}
+
+// On every play, in one batch: Retract(LastPlayed(old)), Assert(LastPlayed(now)).
+
+// Periodically: drop tracks whose latest play is older than 90 days.
+let cut_off = Utc::now() - chrono::Duration::days(90); // computed before, not inside the rule
+let report = store.prune(rule(|_, view, _| match view.latest() {
+    Some(live) if live.last.at >= cut_off => Verdict::Keep,
+    _ => Verdict::Drop,
+}))?;
+```
+
+Each kept track ends up with a single `LastPlayed` assert. Check first with `dry_run`, and if you want a trace, append your own audit fact after a successful prune; prune writes none.
+
+**Modelling note.** Prune never merges distinct values. An occurrence modelled as `Played(ts)` per play ([ADR-001](docs/adr/001-retraction-identity-and-occurrence-modelling.md)) is a distinct value for every play, so a live entity keeps every one of them (first and latest line of each): a prune drops whole entities, it does not thin out the repeated occurrences of one that stays. If you want compaction, model the aggregate explicitly (`LastPlayed(ts)` replaced on update, or a `PlayCount(n)` replaced as it grows). Aggregates that depend on history, such as counters built from many lines, see fewer lines after a prune unless the rule asks to keep every line of a value with `PruneRule::retention` returning `Retention::AllLines`.
+
+## Entity folding
+
+Sometimes two entities turn out to be one: a file is re-downloaded and gets a new content hash, or a duplicate identity is discovered later. **Folding** reads them as one entity without losing who said what. `T` absorbs `X` through an ordinary ref fact on `T`, such as `Replaces(X)`. While that fact is live, `X` is *folded into* `T`, the *head*. Folding is a read-time view, a pure function of the log prefix, like cardinality in [ADR-001](docs/adr/001-retraction-identity-and-occurrence-modelling.md):
+
+- Nothing is rewritten or restamped, `X` gets no tombstone, and facts about `X` stay on `X`.
+- Refs to `X` are not rewritten either. Resolve them at read time with `head(&X)`, like a MusicBrainz redirect.
+- To un-fold, retract the edge. Facts written to `X` after the fold go back to `X` alone.
+
+The module is `folding` (not `fold`, which would clash with the aggregation sense of "fold"). It is core, with no I/O. See [ADR-005](docs/adr/005-entity-folding-view.md).
+
+### Declaring the edge
+
+The absorb edge is a plain ref in your `RefSchema` (`RefKind::Ref`, not a component). The *reader* says which ref attributes absorb, as `RefPolicy::pins` says which refs pin:
+
+```rust
+use stainless_facts::{FoldPolicy, Folding};
+
+// `Value::Replaces(old)` is a RefKind::Ref attribute, `RefAttr::Replaces`.
+let policy = FoldPolicy::new().absorbs(|attr| attr == RefAttr::Replaces);
+let mut folding: Folding<Entity, Value, String> = Folding::new(policy);
+
+for fact in &facts {
+    folding.observe(fact);          // in log order; observe_open takes OpenFacts
+}
+
+folding.status(&old);               // EntityStatus::FoldedInto(&new)
+folding.head(&old);                 // &new (the entity itself if not folded or unknown)
+folding.members(&new);              // &[new, old]: the head, then members in fold order
+```
+
+`status` is one of `Live`, `FoldedInto(&head)`, `Retired` (seen, no live value) or `Unknown`; the enum is `#[non_exhaustive]`, so match it with a wildcard arm. Refs inside `Attr::Unknown` values are never edges.
+
+**Competing claims.** If two entities claim the same `X`, the live edge with the earliest first stamp (timestamp, then log order) wins. The other is inert and listed by `claims()` (`Claim { by, target, holder }`). Retracting the winner hands `X` to the next claim. Self edges, repeated edges and cycles are inert too (the first edge of a cycle folds, the one closing it does not). Edges are directed, with no symmetric closure, and the claim policy is not configurable.
+
+### Reading a folded entity
+
+`folding.view(&e)` is `Some` exactly when `e` is `Live` (an unfolded live entity is a class of one); view a folded entity's `head` instead. It is computed on read, so keep the view while you read several attributes.
+
+How an attribute is read is a per-attribute `AttrRule` with two independent axes:
+
+- `Lineage`, which members contribute: `Merge` (all of them), `KeepTarget` (the head's own live entries for the attribute if it has any, else all members), `Drop` (only the head's).
+- `Projection`, which value is `current()`: `Latest`, `Earliest` or `Union` (the same choices as [Fold strategies](#fold-strategies)).
+
+Attributes are keyed by a type you choose that implements `FoldKey<V>`, typically a fieldless enum with a variant per attribute. The default key `()` puts every known attribute under one rule. An attribute this reader cannot decode is `AttrKey::Unknown(tag)` and goes through the same rule function, so it is yours to override; the default rule is `Latest` + `Merge`.
+
+```rust
+use stainless_facts::{AttrKey, AttrRule, FoldKey, FoldPolicy, Lineage, Projection};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind { Tag, Title, File, Purchase, Play, Other }
+
+impl FoldKey<Value> for Kind {
+    fn fold_key(value: &Value) -> Self {
+        match value {
+            Value::Tag(_) => Kind::Tag,
+            // ...
+        }
+    }
+}
+
+let policy = FoldPolicy::new()
+    .absorbs(|attr| attr == RefAttr::Replaces)
+    .rule(|key| match key {
+        AttrKey::Known(Kind::Tag) => AttrRule::new(Projection::Latest, Lineage::Merge),
+        AttrKey::Known(Kind::File) => AttrRule::new(Projection::Latest, Lineage::KeepTarget),
+        AttrKey::Known(Kind::Purchase | Kind::Play) => AttrRule::new(Projection::Union, Lineage::Merge),
+        _ => AttrRule::default(),
+    });
+let folding: Folding<Entity, Value, String, Kind> = Folding::new(policy);
+```
+
+`rule` replaces any earlier rule, and `AttrRule`, `Projection` and `Lineage` are `#[non_exhaustive]`, so build rules with `AttrRule::new`.
+
+```rust
+let view = folding.view(&new).unwrap();     // FoldedEntity
+let tags = view.attr(&AttrKey::Known(Kind::Tag));   // FoldedAttr
+tags.latest();      // Option<&FoldedLive>: greatest `last` stamp
+tags.earliest();    // least `first` stamp
+tags.union();       // every value, in first-stamp order
+tags.current();     // per the attribute's AttrRule::projection
+view.attrs();       // every non-empty attribute
+```
+
+Each `FoldedLive` carries the value, `first` and `last` stamps and the `source` of the latest assert (stamps compare across entities, so the view reads as if every contributing assert had been made on one entity), and `origins: Vec<Origin>`: the members the value is live on, each with its own stamps and source.
+
+### Removing a value
+
+A Retract cancels the equal live value only on the entity it is written to ([ADR-001](docs/adr/001-retraction-identity-and-occurrence-modelling.md)); the lineage is never searched, so what a retract means does not depend on fold state. "As if asserted on one entity" holds for asserts only. To remove a value from a folded view, write one Retract per origin; `retract_folded` does that:
+
+```rust
+use stainless_facts::retract_folded;
+
+let live = tags.union().iter().find(|l| l.value == &Attr::Known(Value::Tag("rock".into()))).unwrap();
+let retracts: Vec<OpenFact<_, _, _>> = retract_folded(live, now, "user".to_string());
+// append them in one batch
+```
+
+**KeepTarget caveat.** Under `KeepTarget` the origins of a value are the head alone while the head has entries for the attribute. Retracting the head's last entry makes the attribute fall back to the lineage, so the same value can reappear from a member. Retract it there too, or retract the edge.
+
+### Aggregates over folded entities
+
+`FoldingAggregates` runs your existing `FactAggregator` over folded entities, one aggregate per head. It keeps the contract of `aggregate_facts_into_with`:
+
+```rust
+use stainless_facts::FoldingAggregates;
+
+let mut tracks: FoldingAggregates<Entity, Value, String, Track> =
+    FoldingAggregates::new(FoldPolicy::new().absorbs(|a| a == RefAttr::Replaces));
+let touched = tracks.apply_facts(facts, |id| Track::new(id));   // apply_open_facts for OpenFacts
+
+tracks.get(&new);               // Some(&Track), None for a folded entity
+tracks.get_resolved(&old);      // Some((&new, &Track))
+tracks.status(&old);
+tracks.aggregates();            // heads and unfolded entities only
+tracks.folding();               // the Folding underneath
+```
+
+- An entity nothing is folded into gets its facts passed straight through. With no absorb edge ever asserted, the map is exactly what `aggregate_facts_into_with` gives.
+- On a head with members, a fact is passed through when the view changes exactly as the fact says, or skipped when the view does not read it. The fact's entity is then the *origin*, the member it was written to; the map key, and what `init` receives, is the head.
+- Anything else, and every change of the classes (an edge asserted or retracted), marks the head for a rebuild: `init(&head)`, then the view's live values replayed as asserts in stamp order, two lines per value and origin (first and latest). `init` is therefore also called on every rebuild.
+- The touched set is the `aggregate_facts_into` contract plus every entity whose status changed (which may be absent from the map afterwards).
+
+**Caveat.** A rebuild replays the live values, not the history. An aggregate whose state depends on more (a counter of every assert) sees that reduction once a class is folded or un-folded, as after a [prune](#pruning). An aggregate built on `LiveSet`s agrees with the view. The ledger keeps only the source of a value's latest assert, so the replayed first line carries that source too.
+
+### Checkpoint and resume
+
+`Folding` and `FoldingAggregates` serialize (deterministically) as a `FoldingCheckpoint` and a `FoldingAggregatesCheckpoint`, but are not `Deserialize` themselves, because the policy holds closures. Deserialize the checkpoint and resume it under the same policy; the heads, members and claims are derived again:
+
+```rust
+let saved = serde_json::to_string(&folding)?;
+let checkpoint: FoldingCheckpoint<Entity, Value, String> = serde_json::from_str(&saved)?;
+let folding = Folding::resume(checkpoint, policy);
+// FoldingAggregates::resume(checkpoint, policy), and keep passing the same `init`
+```
+
+Folding a prefix, checkpointing and folding the rest gives exactly the state of folding the whole log. Only deserialize what a `Folding` serialized.
+
+### Pruning folded entities
+
+A prune that **pins the absorb attribute** (`RefPolicy::pins`) leaves every folded view unchanged: live values, stamps, sources and relative order are preserved, and a kept head keeps its targets.
+
+```rust
+let policy = RefPolicy::new().pins(|attr| attr == RefAttr::Replaces);
+```
+
+Hazards, because v1 has no "follows" cascade:
+
+- Without the pin, a rule that drops an absorbed entity removes its values from the view.
+- Dropping the *winning* head of a competing claim hands `X` to a kept loser on the next fold.
+- Dropping a head un-folds its members. Pins cannot prevent this: pins keep targets of kept entities, not the heads themselves.
+- An entity with no live value is dropped (`DropReason::Empty`) whatever the rule says, so a `Retired` entity becomes `Unknown`.
+
+### Cost
+
+A `Folding` keeps a ledger per seen entity: every distinct value, and the live ones with their stamps and sources, the cost of a prune's first pass. A ledger finds a value by scanning the entity's distinct values linearly (shared with prune), which matters for an entity with very many distinct values, such as a play per ULID. A hashed lookup is a follow-up. An edge older than edges already seen makes `Folding` re-run the procedure over its connected component.
+
+### Recipe: a re-downloaded track (MDMA)
+
+A track is identified by its content hash. Re-downloading it produces a new hash. The new track asserts `Replaces(old)`:
+
+```rust
+let policy = FoldPolicy::new()
+    .absorbs(|attr| attr == RefAttr::Replaces)
+    .rule(|key| match key {
+        // Tags: by their real timestamps, whichever hash they were written to.
+        AttrKey::Known(Kind::Tag) => AttrRule::new(Projection::Latest, Lineage::Merge),
+        // Derived from the file on disk: the new file's values win while it has any.
+        AttrKey::Known(Kind::File) => AttrRule::new(Projection::Latest, Lineage::KeepTarget),
+        // Every purchase and every play counts, whichever hash it was on.
+        AttrKey::Known(Kind::Purchase | Kind::Play) => AttrRule::new(Projection::Union, Lineage::Merge),
+        _ => AttrRule::default(),
+    });
+```
+
+- `Tag` (`Latest` + `Merge`) resolves by real timestamps across both hashes.
+- File-derived attributes (`KeepTarget`) come from the new file once it has its own, and from the old one until then.
+- Purchase ids and plays (`Union` + `Merge`) are all kept. A play logged late on the *old* hash shows under the new one, with the old hash as its origin.
+- Retracting `Replaces(old)` undoes it: both entities read as they did before, and the late play stays on the old hash.
 
 ## Design Principles
 

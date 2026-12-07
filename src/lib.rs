@@ -27,6 +27,29 @@ pub use refs::{
     RefSchema,
 };
 
+// Live sets: the ADR-001 liveness rule as fold strategies - core, no feature needed
+pub mod live;
+pub use live::{Asserted, EarliestWins, LatestWins, Live, LiveSet, Retracted, Stamp, Union};
+
+// Per-entity ledger shared by prune and folding - core, crate-internal
+mod ledger;
+
+// Entity folding (ADR-005) - core, no feature needed
+pub mod folding;
+pub use folding::{
+    retract_folded, AttrKey, AttrRule, Claim, EntityStatus, FoldKey, FoldPolicy, FoldedAttr,
+    FoldedEntity, FoldedLive, Folding, FoldingAggregates, FoldingAggregatesCheckpoint,
+    FoldingCheckpoint, Lineage, Origin, Projection,
+};
+
+// Prune planning (ADR-004) - core, no feature needed
+pub mod prune;
+pub use prune::{
+    by_view, prune, prune_with_refs, rule, Context, DanglingRef, Disposition, DropReason,
+    EntityView, LiveValue, NoRefs, Plan, PruneReport, PruneRule, PrunedFacts, Pruner, RefPolicy,
+    Refs, Retention, Verdict,
+};
+
 // Sync I/O - only with io feature
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
@@ -38,7 +61,8 @@ pub mod store;
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
 pub use io::{
-    read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter, ReadError, WriteError,
+    read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter, FilePruneReport, LineError,
+    Outcome, PruneError, PruneFile, ReadError, Unreadable, UnreadableLine, WriteError,
 };
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
@@ -242,7 +266,9 @@ pub type OpenFact<E, V, S> = Fact<E, Attr<V>, S>;
 /// The fold functions do not enforce this rule. They are mechanism-only:
 /// they dispatch each fact to the aggregate and leave matching to it, so
 /// existing aggregators and logs fold unchanged. Aggregators should follow
-/// the rule.
+/// the rule. [`LiveSet`] implements it, with [`LatestWins`],
+/// [`EarliestWins`] and [`Union`] as fold strategies; see the
+/// [`live`] module.
 ///
 /// Occurrences that can repeat with equal content, such as plays, should be
 /// modelled as distinct values: put a writer-minted id (e.g. a ULID or

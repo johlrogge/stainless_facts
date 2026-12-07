@@ -382,7 +382,7 @@ where
         }
     }
 
-    fn apply(&mut self, source: &E, value: &V, operation: Operation) {
+    pub(crate) fn apply(&mut self, source: &E, value: &V, operation: Operation) {
         let Some((attr, child)) = value.ref_target() else {
             return;
         };

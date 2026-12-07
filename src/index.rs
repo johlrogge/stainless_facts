@@ -62,7 +62,7 @@
 //! `tokio::task::spawn_blocking`.
 
 use crate::codec::peek_entity_bytes;
-use crate::io::{lines_at, LineCursor, ReadError};
+use crate::io::{atomic, lines_at, LineCursor, ReadError};
 use crate::{Fact, OpenFact, RefIndex, RefSchema, StreamPosition};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -73,7 +73,6 @@ use std::fs::{self, File};
 use std::hash::Hash;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 /// The sidecar's `format` field.
@@ -438,16 +437,6 @@ fn check_consistency<E>(sidecar: &SidecarIn<E>) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Write `bytes` to a new file at `path` and flush it to disk.
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-/// Numbers the temporary files of [`EntityIndex::save`] within a process.
-static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 /// Decode `line`, which the index lists under `entity`. `Ok(None)` if the
 /// line belongs to another entity: it decodes to a different one, or does
 /// not decode and its entity peeks as a different one or not as `E` at all.
@@ -634,27 +623,21 @@ where
     /// `<sidecar>.tmp.<process id>.<sequence>`, flushed to disk, and renamed
     /// over `sidecar`, so a reader sees either the old sidecar or the new
     /// one, and a crash leaves at worst a stray temporary file, which is
-    /// ignored. The sequence number is unique within the process, so saves
-    /// from several threads or processes do not share a temporary file; no
-    /// lock is taken, and the last rename wins. The directory is not
-    /// flushed.
+    /// ignored. The temporary file is created exclusively, and a name that
+    /// is already taken (such as a stray from a crashed process whose id was
+    /// reused) is skipped for the next sequence number, so saves from
+    /// several threads or processes never share a temporary file and an
+    /// existing file is never truncated or removed. No lock is taken, and
+    /// the last rename wins. The directory is not flushed. On Unix, an
+    /// existing sidecar's permission bits are kept.
     ///
     /// # Errors
     ///
     /// [`IndexError::Io`] if writing fails; `sidecar` is then unchanged.
     pub fn save(&self, sidecar: impl AsRef<Path>) -> Result<(), IndexError> {
-        let sidecar = sidecar.as_ref();
         let bytes = self.sidecar_bytes()?;
-        let sequence = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let mut tmp = sidecar.as_os_str().to_owned();
-        tmp.push(format!(".tmp.{}.{sequence}", std::process::id()));
-        let tmp = PathBuf::from(tmp);
-
-        let result = write_synced(&tmp, &bytes).and_then(|()| fs::rename(&tmp, sidecar));
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(result?)
+        atomic::write_atomically(sidecar.as_ref(), "", |file| file.write_all(&bytes), false)?;
+        Ok(())
     }
 
     /// Open the index for `stream` from its sidecar
