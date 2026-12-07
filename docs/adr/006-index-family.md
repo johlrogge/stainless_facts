@@ -1,6 +1,6 @@
 # ADR-006: The standard indexes are a family of derived sidecars
 ## Status
-Proposed, 2026-12-07. Decisions 5, 6, 8 and 10 were made by the maintainer and are binding. The API in Decision 9 is a sketch.
+Accepted, 2026-12-07. Proposed 2026-12-07. Decisions 5, 6, 8 and 10 were made by the maintainer and are binding. VAET (#22) shipped with this ADR; AVET (#23) and AEVT (#24) follow it. Amended where implementation and review settled details (see Amendments).
 ## Decision
 1. **Datomic's indexes, mapped onto one append-only stream.** Each is derived from the stream, which stays the only source of truth.
 
@@ -78,6 +78,18 @@ Proposed, 2026-12-07. Decisions 5, 6, 8 and 10 were made by the maintainer and a
 
 12. **Prune needs nothing special.** A rewrite changes the anchor window, which gives Replaced or Truncated and then a rebuild. Rolling an index back to `first_change` is a possible later optimisation.
 
+## Amendments
+Settled during implementation and review, 2026-12-07:
+- **Layout.** The shared layer is `src/index/sidecar.rs`; the kinds are `src/index/entities.rs` and `src/index/reverse.rs`, with `src/index.rs` as the module root (the same layout as `folding`). The kind trait is implemented by the entries type itself, so the public newtypes gain no bounds.
+- **Loading.** A sidecar is read in two passes: the header fields into a map (skipping `entries` and `skipped`), then the whole file directly into its typed form. Going through `serde_json::Value` lost integers wider than 64 bits, so such sidecars never loaded and were rebuilt on every open; that bug dated from ADR-003 (0.4.0) and is fixed here. A sidecar with a duplicate top-level key now fails to load (and is rebuilt).
+- **Header errors.** A wrong `entity_type` stays `EntityTypeMismatch`, as for `EntityIndex`. The other fingerprint fields give `HeaderMismatch` when they differ and `NotAnIndex` when missing. `NotAnIndex` now reads "Not an index of this kind". The `Moved` and `SchemaChanged` messages are neutral between index kinds.
+- **What VAET classifies as a ref line.** The tag is peeked first. If the attribute has no string `t` (serde's sequence form, `["Part", 10]`), the line is decoded in full, so VAET sees the same refs as `RefIndex`. The timestamp is decoded on ref lines, so a line `RefIndex`'s fold would reject is not indexed. Provenance (`S`) is not decoded: `owner` agrees with `RefIndex::owner` over a fold of every line whose entity, value, timestamp and operation decode. A tag missing from `REF_TAGS` hides those refs until fixed (`assert_ref_schema!` catches it); the fingerprint then rebuilds.
+- **`SchemaChanged`** also fires when a skipped line becomes irrelevant (a ref tag whose new value is not a ref): one rebuild that only changes the skipped list, never a wrong answer. It also covers an entity type that widened.
+- **`read_referrers`** returns every line of every referrer of the target, live or not, in log order. It checks that each line still decodes to its source and value, and that each referrer's last line has the operation its `live` flag came from; anything else is `Moved`. All positions are read in one pass on one handle with one anchor check.
+- **`Referrer` stays `Copy`**: it is `#[non_exhaustive]`, and any future field must be `Copy` too.
+- **`targets()`** lists referenced entities in first-appearance order, like `entities()`.
+- **Golden bytes** pin both `.entities` and `.vaet`.
+
 ## Why
 MDMA asks for lookups that a full scan answers too slowly:
 - who refers to a track (setlists, recordings, folding's competing claims);
@@ -111,6 +123,7 @@ Datomic answers these with four covering indexes over its log. A single append-o
 - A single-scan driver for several indexes.
 - A cold `read_folded` over VAET and EAVT (ADR-005), with its own laws.
 - `read_subtree` using VAET's `owner` to remove its blind spot.
+- `Attr<V>` decodes through `serde_json::Value`, so wide integers in values are lost outside the indexes too (a separate fix).
 - Rolling an index back to `first_change` after a prune.
 - A typed range order for AVET.
 - `retract_entity` (ADR-002).
