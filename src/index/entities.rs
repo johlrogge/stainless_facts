@@ -1,6 +1,6 @@
 //! The entity index (EAVT): entity to the positions of its lines.
 
-use super::sidecar::{read_verified, Class, IndexKind, Sidecar};
+use super::sidecar::{check_entity_type, read_verified, Class, IndexKind, Sidecar};
 use super::{IndexError, Opened, Staleness, Update};
 use crate::codec::peek_entity_bytes;
 use crate::io::ReadError;
@@ -87,18 +87,7 @@ where
     }
 
     fn check_header(header: &Map<String, JsonValue>) -> Result<(), IndexError> {
-        let expected = std::any::type_name::<E>();
-        let found = header
-            .get("entity_type")
-            .and_then(JsonValue::as_str)
-            .ok_or(IndexError::NotAnIndex)?;
-        if found != expected {
-            return Err(IndexError::EntityTypeMismatch {
-                found: found.to_owned(),
-                expected: expected.to_owned(),
-            });
-        }
-        Ok(())
+        check_entity_type::<E>(header)
     }
 
     fn from_stored(entries: Self::Stored) -> Result<Self, IndexError> {

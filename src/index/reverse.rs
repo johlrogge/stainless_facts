@@ -1,7 +1,7 @@
 //! The reverse index (VAET): ref target to the referrers and the positions
 //! of their lines.
 
-use super::sidecar::{read_verified, Class, IndexKind, Sidecar};
+use super::sidecar::{check_entity_type, read_verified, Class, IndexKind, Sidecar};
 use super::{IndexError, Opened, Staleness, Update};
 use crate::codec::{peek_entity_and_tag_bytes, peek_entity_bytes};
 use crate::io::ReadError;
@@ -206,17 +206,7 @@ where
     /// ([`IndexError::EntityTypeMismatch`]), then the value type, the ref
     /// tags and the schema version ([`IndexError::HeaderMismatch`]).
     fn check_header(header: &Map<String, JsonValue>) -> Result<(), IndexError> {
-        let expected = std::any::type_name::<E>();
-        let found = header
-            .get("entity_type")
-            .and_then(JsonValue::as_str)
-            .ok_or(IndexError::NotAnIndex)?;
-        if found != expected {
-            return Err(IndexError::EntityTypeMismatch {
-                found: found.to_owned(),
-                expected: expected.to_owned(),
-            });
-        }
+        check_entity_type::<E>(header)?;
         check_field(header, "value_type", std::any::type_name::<V>().into())?;
         check_field(header, "ref_tags", ref_tags::<E, V>().into())?;
         check_field(header, "schema_version", V::SCHEMA_VERSION.into())
@@ -267,28 +257,22 @@ where
     /// (entity, value, timestamp and operation): if that fails it is
     /// skipped, and otherwise it is indexed if its value is a ref and
     /// irrelevant if not. A line whose entity does not decode as `E`, or
-    /// that is not a well-formed five-element line, is skipped; one whose
-    /// attribute has no string tag cannot be a ref and is irrelevant.
+    /// that is not a well-formed five-element line, is skipped.
+    ///
+    /// A line whose attribute has no string tag but whose entity decodes is
+    /// decoded whole too, since `V` may still accept its attribute (serde's
+    /// adjacently tagged enums also accept the sequence form `[tag,
+    /// content]`, and so does [`Attr<V>`](crate::Attr), and with it
+    /// [`RefIndex`](crate::RefIndex)): it is indexed if it decodes to a
+    /// ref, and irrelevant otherwise, also if it does not decode, as it is
+    /// then not an open fact either.
     fn classify(line: &[u8]) -> Class<RefLine<E, V>> {
         match peek_entity_and_tag_bytes::<E>(line) {
             Ok((_, tag)) if !V::REF_TAGS.iter().any(|&t| t == tag.as_ref()) => Class::Irrelevant,
-            Ok(_) => match serde_json::from_slice::<RefLineIn<E, V>>(line.trim_ascii()) {
-                Ok(RefLineIn(source, value, _, _, op)) => match value.ref_target() {
-                    Some((attr, target)) => {
-                        let target = target.clone();
-                        Class::Indexed(RefLine {
-                            source,
-                            target,
-                            attr,
-                            value,
-                            op,
-                        })
-                    }
-                    None => Class::Irrelevant,
-                },
-                Err(_) => Class::Skipped,
-            },
-            Err(_) if peek_entity_bytes::<E>(line).is_ok() => Class::Irrelevant,
+            Ok(_) => decode_ref_line(line).unwrap_or(Class::Skipped),
+            Err(_) if peek_entity_bytes::<E>(line).is_ok() => {
+                decode_ref_line(line).unwrap_or(Class::Irrelevant)
+            }
             Err(_) => Class::Skipped,
         }
     }
@@ -362,27 +346,63 @@ where
     }
 }
 
-/// Decode `line`, which the index lists for the referrer `(source, value)`.
-/// `Ok(None)` if the line no longer has that source and value: it decodes
-/// to others, or it does not decode and its ref part decodes to others or
-/// not at all. A line whose ref part still matches but that does not
-/// decode (its provenance is not an `S`) is an inner
-/// [`ReadError::Deserialization`].
+/// Decode `line` whole (entity, value, timestamp and operation): indexed if
+/// its value is a ref, irrelevant if not, and `None` if it does not decode.
+fn decode_ref_line<E, V>(line: &[u8]) -> Option<Class<RefLine<E, V>>>
+where
+    E: DeserializeOwned + Clone,
+    V: RefSchema<E> + DeserializeOwned,
+{
+    let RefLineIn::<E, V>(source, value, _, _, op) =
+        serde_json::from_slice(line.trim_ascii()).ok()?;
+    Some(match value.ref_target() {
+        Some((attr, target)) => {
+            let target = target.clone();
+            Class::Indexed(RefLine {
+                source,
+                target,
+                attr,
+                value,
+                op,
+            })
+        }
+        None => Class::Irrelevant,
+    })
+}
+
+/// One line [`ReverseIndex::read_referrers`] expects: the referrer it is
+/// listed for, and, for the referrer's last line, the operation its
+/// liveness was derived from.
+struct Expected<'a, E, V: RefSchema<E>> {
+    entry: &'a RefEntry<E, V>,
+    last_op: Option<Operation>,
+}
+
+/// Decode `line`, which the index lists as `expected`. `Ok(None)` if the
+/// line no longer matches: its source or value differ, or, for the last
+/// line, its operation, whether it decodes or, if it does not, its ref
+/// part decodes to others or not at all. A line whose ref part still
+/// matches but that does not decode (its provenance is not an `S`) is an
+/// inner [`ReadError::Deserialization`].
 fn decode_referrer<E, V, S>(
     line: &[u8],
-    source: &E,
-    value: &V,
+    expected: &Expected<'_, E, V>,
 ) -> Result<Option<Fact<E, V, S>>, ReadError>
 where
     E: DeserializeOwned + Eq,
-    V: DeserializeOwned + Eq,
+    V: RefSchema<E> + DeserializeOwned + Eq,
     S: DeserializeOwned,
 {
+    let matches = |source: &E, value: &V, op: Operation| {
+        *source == expected.entry.source
+            && *value == expected.entry.value
+            && expected.last_op.is_none_or(|last| last == op)
+    };
     match Fact::<E, V, S>::decode_bytes(line) {
-        Ok(fact) if fact.entity() == source && fact.value() == value => Ok(Some(fact)),
+        Ok(fact) if matches(fact.entity(), fact.value(), fact.operation()) => Ok(Some(fact)),
         Ok(_) => Ok(None),
         Err(e) => match serde_json::from_slice::<RefLineIn<E, V>>(line.trim_ascii()) {
-            Ok(RefLineIn(s, v, ..)) if s == *source && v == *value => {
+            Ok(RefLineIn(s, v, _, _, op)) if matches(&s, &v, op) => {
                 Err(ReadError::Deserialization(e))
             }
             _ => Ok(None),
@@ -399,7 +419,8 @@ where
 /// referrer of its own.
 ///
 /// New fields may be added in minor releases: read the fields directly, or
-/// use `..` when destructuring.
+/// use `..` when destructuring. `Referrer` is `Copy` and stays `Copy`: any
+/// field added later will be `Copy` too.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Referrer<'a, E, V: RefSchema<E>> {
@@ -468,7 +489,18 @@ impl<'a, E, V: RefSchema<E>> Referrer<'a, E, V> {
 /// attributes this reader does not know ([`Attr::Unknown`](crate::Attr))
 /// are invisible, as for [`RefIndex`](crate::RefIndex). A line whose entity
 /// does not decode as `E`, or that is not a well-formed five-element line,
-/// is skipped too.
+/// is skipped too. An attribute without a string tag, such as the sequence
+/// form `["Part", 10]` that serde's adjacently tagged enums also accept, is
+/// decoded whole and indexed if it is a ref, as
+/// [`RefIndex`](crate::RefIndex) would see it.
+///
+/// So [`owner`](Self::owner) agrees with
+/// [`RefIndex::owner`](crate::RefIndex::owner) over a fold of every line
+/// whose entity, value, timestamp and operation decode; the provenance is
+/// never decoded. A ref whose tag is missing from
+/// [`RefSchema::REF_TAGS`] is invisible to the index until the tags are
+/// fixed, which then rebuilds it (the sidecar records them): check them
+/// with [`assert_ref_schema!`](crate::assert_ref_schema).
 ///
 /// # Staleness and schema changes
 ///
@@ -699,11 +731,21 @@ where
         self.0.entries.referrers(target).iter().map(Referrer::of)
     }
 
-    /// The owner of `child` through live component refs, as
-    /// [`RefIndex::owner`](crate::RefIndex::owner) gives it after a fold of
-    /// the same stream: the sources of the live
-    /// [`RefKind::Component`] referrers of `child`, each once, sorted by
-    /// `E`.
+    /// The owner of `child` through live component refs: the sources of the
+    /// live [`RefKind::Component`] referrers of `child`, each once, sorted
+    /// by `E`.
+    ///
+    /// It agrees with [`RefIndex::owner`](crate::RefIndex::owner) over a
+    /// fold of every line of the stream (up to [`end`](Self::end)) whose
+    /// entity, value, timestamp and operation decode. The provenance `S` is
+    /// not decoded, as for the [`EntityIndex`](crate::EntityIndex), so a
+    /// line whose provenance a reader's `S` rejects still counts here.
+    ///
+    /// This holds only if [`RefSchema::REF_TAGS`] lists the tag of every
+    /// ref attribute: refs whose tag is missing are invisible to the index
+    /// until it is fixed (the sidecar records the tags, so fixing them
+    /// rebuilds it). Check the schema with
+    /// [`assert_ref_schema!`](crate::assert_ref_schema) in a unit test.
     pub fn owner<Q>(&self, child: &Q) -> Owner<'_, E>
     where
         E: Borrow<Q> + Ord,
@@ -733,17 +775,19 @@ where
     /// included; call [`update`](Self::update) first to include them.
     ///
     /// Each line read is checked to still have its referrer's source and
-    /// value, and each position to still be the start of a line, which
-    /// catches a line rewritten in place before the anchor window. So the
-    /// only inner error is [`ReadError::Deserialization`], for a line whose
-    /// source and value still match but whose provenance does not decode
-    /// as `S`.
+    /// value, the last line of each referrer to still have the operation
+    /// its [`live`](Referrer::live) flag was derived from, and each position
+    /// to still be the start of a line, which catches a line rewritten in
+    /// place before the anchor window. So the only inner error is
+    /// [`ReadError::Deserialization`], for a line that still matches but
+    /// whose provenance does not decode as `S`.
     ///
     /// # Errors
     ///
     /// [`IndexError::Stale`] if the stream no longer matches the index
     /// ([`Staleness::Moved`] if a line read no longer has its referrer's
-    /// source and value, or a position is no longer a line start), and
+    /// source and value, a referrer's last line no longer has its
+    /// operation, or a position is no longer a line start), and
     /// [`IndexError::Io`] if it cannot be read.
     // The nested result is the point: outer for the stream, inner per line.
     #[allow(clippy::type_complexity)]
@@ -761,23 +805,38 @@ where
             // Not stale, so the index is empty too.
             return Ok(Vec::new());
         };
-        let mut lines: Vec<(StreamPosition, &RefEntry<E, V>)> = self
+        let mut lines: Vec<(StreamPosition, Expected<'_, E, V>)> = self
             .0
             .entries
             .referrers(target)
             .iter()
-            .flat_map(|entry| entry.positions.iter().map(move |&at| (at, entry)))
+            .flat_map(|entry| {
+                let last = entry.positions.len() - 1;
+                let last_op = if entry.live {
+                    Operation::Assert
+                } else {
+                    Operation::Retract
+                };
+                entry.positions.iter().enumerate().map(move |(i, &at)| {
+                    let last_op = (i == last).then_some(last_op);
+                    (at, Expected { entry, last_op })
+                })
+            })
             .collect();
         // Positions are unique, so this is the log order.
         lines.sort_unstable_by_key(|&(at, _)| at);
+        let (positions, expected): (Vec<StreamPosition>, Vec<_>) = lines.into_iter().unzip();
+        // `verify` is called in position order, but not for a position that
+        // is not a line start. Such a position fails the whole read with
+        // `Moved` at itself, before any later position, so the lines after
+        // it, which `expected` may then no longer line up with, never
+        // decide the result.
+        let mut expected = expected.iter();
         let mut reader = BufReader::new(file);
-        let mut facts = Vec::with_capacity(lines.len());
-        for (at, entry) in lines {
-            facts.extend(read_verified(&mut reader, &[at], |line| {
-                decode_referrer(line, &entry.source, &entry.value)
-            })?);
-        }
-        Ok(facts)
+        read_verified(&mut reader, &positions, |line| match expected.next() {
+            Some(expected) => decode_referrer(line, expected),
+            None => Ok(None),
+        })
     }
 
     /// Just past the last complete line indexed: where the next

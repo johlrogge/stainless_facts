@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - The `IndexError::NotAnIndex` message is now "Not an index of this kind" (it also covers a sidecar of another index's format)
 
+### Fixed
+- Index sidecars whose entities (or, for the reverse index, values) contain integers wider than 64 bits, such as `u128` ids, failed to load and were rebuilt on every open. The sidecar header is now read on its own and the entries are decoded straight from the file, without going through `serde_json::Value`
+
 ### Internal
 - The sidecar machinery (load, save, staleness checks, anchor) is shared by `EntityIndex` and `ReverseIndex`; the `.entities` bytes are pinned by a golden test, so the format is unchanged
 

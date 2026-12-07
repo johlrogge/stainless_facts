@@ -123,16 +123,23 @@ pub enum Staleness {
     ///
     /// For a [`ReverseIndex`], found by
     /// [`read_referrers`](ReverseIndex::read_referrers): a line it lists
-    /// for a referrer no longer has that referrer's source and value.
+    /// for a referrer no longer has that referrer's source and value, the
+    /// last line of a referrer no longer has the operation its liveness
+    /// was derived from, or a position is no longer the start of a line.
     #[non_exhaustive]
     Moved {
         /// The line that changed.
         at: StreamPosition,
     },
-    /// A line a [`ReverseIndex`] recorded as skipped now classifies with
-    /// its value type (for example, a ref attribute's payload that did not
-    /// decode now does), so the value type, or the entity type, changed
-    /// since the index was built.
+    /// A line a [`ReverseIndex`] recorded as skipped is no longer skipped
+    /// (for example, a ref attribute's payload that did not decode now
+    /// does), so the value type, or the entity type, changed since the
+    /// index was built.
+    ///
+    /// It also fires when the line now decodes to a value that is not a
+    /// ref, so that it is irrelevant rather than indexed. The rebuild then
+    /// changes only the skipped lines, so it costs one rebuild that a finer
+    /// check could have avoided, but never gives a wrong answer.
     #[non_exhaustive]
     SchemaChanged {
         /// The first skipped line that now classifies.
@@ -160,12 +167,12 @@ impl std::fmt::Display for Staleness {
             ),
             Staleness::Moved { at } => write!(
                 f,
-                "the line at byte {} belongs to another entity",
+                "the line at byte {} is no longer what the index lists there",
                 at.offset()
             ),
             Staleness::SchemaChanged { at } => write!(
                 f,
-                "the skipped line at byte {} now decodes with the value type",
+                "the skipped line at byte {} is no longer skipped, so the schema changed",
                 at.offset()
             ),
         }
@@ -790,12 +797,39 @@ mod tests {
         );
     }
 
+    /// The manual `Debug` prints what the derived one did before the index
+    /// was split into a generic sidecar and its entries.
+    #[test]
+    fn entity_index_debug_output_is_pinned() {
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+        let a = line("a", 1);
+        write_lines(path, &[&a, "junk\n"]);
+        let index = Index::build(path).unwrap();
+        let (skipped, end) = (a.len(), a.len() + 5);
+        let fnv = fnv1a64(&std::fs::read(path).unwrap());
+
+        assert_eq!(
+            format!("{index:?}"),
+            format!(
+                concat!(
+                    r#"EntityIndex {{ entries: [("a", [StreamPosition(0)])], slot: {{"a": 0}}, "#,
+                    "end: StreamPosition({end}), anchor: Anchor {{ len: {end}, fnv1a64: {fnv} }}, ",
+                    "indexed: 1, skipped: [StreamPosition({skipped})], skipped_verified: true }}",
+                ),
+                end = end,
+                fnv = fnv,
+                skipped = skipped,
+            )
+        );
+    }
+
     #[test]
     fn staleness_displays_readably() {
         let stale = IndexError::Stale(Staleness::Moved { at: pos(7) });
         assert_eq!(
             stale.to_string(),
-            "Index is stale: the line at byte 7 belongs to another entity"
+            "Index is stale: the line at byte 7 is no longer what the index lists there"
         );
         let truncated = Staleness::Truncated {
             end: pos(10),
@@ -1462,6 +1496,44 @@ mod tests {
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    /// An entity holding an integer wider than 64 bits, like the ULID-style
+    /// ids the `refs` documentation suggests.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    enum Big {
+        Position(u128),
+    }
+
+    /// Above `u64::MAX`, so it only decodes as a `u128`.
+    const BIG: u128 = 0x0190_6A3C_0000_0000_0000_0000_0000_0001;
+
+    #[test]
+    fn an_entity_wider_than_64_bits_loads_and_is_not_rebuilt() {
+        assert!(BIG > u128::from(u64::MAX));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("facts.stream");
+        let big = Fact::new(
+            Big::Position(BIG),
+            Song::Plays(1),
+            TS.parse().unwrap(),
+            "alice".to_string(),
+            Operation::Assert,
+        );
+        let big_line = format!("{}\n", big.to_line().unwrap());
+        write_lines(&path, &[&big_line, "junk\n"]);
+        let sidecar = EntityIndex::<Big>::sidecar_path(&path);
+        let index = EntityIndex::<Big>::build(&path).unwrap();
+        assert_eq!(index.positions(&Big::Position(BIG)), &[pos(0)]);
+        index.save(&sidecar).unwrap();
+
+        assert_eq!(EntityIndex::<Big>::load(&sidecar).unwrap(), index);
+        let (opened_index, opened) = EntityIndex::<Big>::open_or_build(&path).unwrap();
+        assert!(
+            matches!(opened, Opened::Updated { update, save: Saved::NotNeeded } if update == extended(0, 0, false)),
+            "{opened:?}"
+        );
+        assert_eq!(opened_index, index);
     }
 
     #[test]

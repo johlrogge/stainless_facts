@@ -1,6 +1,6 @@
 //! The reverse index (VAET, ADR-006): unit tests and the laws D1–D8.
 
-use super::{append, extended, file_len, pos, write_lines, TS};
+use super::{append, extended, file_len, pos, write_lines, Wide, BIG, TS};
 use crate::index::sidecar::{fnv1a64, ANCHOR_WINDOW};
 use crate::index::{
     IndexError, Opened, Referrer, ReverseIndex, Saved, Staleness, Unusable, Update,
@@ -20,13 +20,16 @@ use tempfile::NamedTempFile;
 type Id = u64;
 
 /// `Part` and `PartAt` are component refs sharing the `Part` attribute,
-/// `Link` is a plain ref, `At` and `Label` are not refs.
+/// `Link` is a plain ref, `MaybeLink` is a plain ref when it holds an id
+/// (a ref tag whose value need not be a ref), `At` and `Label` are not
+/// refs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", content = "v")]
 enum Val {
     Part(Id),
     PartAt(Id, u8),
     Link(Id),
+    MaybeLink(Option<Id>),
     At(u64),
     Label(String),
 }
@@ -39,13 +42,13 @@ enum RefAttr {
 
 impl RefSchema<Id> for Val {
     type Attr = RefAttr;
-    const REF_TAGS: &'static [&'static str] = &["Part", "PartAt", "Link"];
+    const REF_TAGS: &'static [&'static str] = &["Part", "PartAt", "Link", "MaybeLink"];
 
     fn ref_target(&self) -> Option<(RefAttr, &Id)> {
         match self {
             Val::Part(id) | Val::PartAt(id, _) => Some((RefAttr::Part, id)),
-            Val::Link(id) => Some((RefAttr::Link, id)),
-            Val::At(_) | Val::Label(_) => None,
+            Val::Link(id) | Val::MaybeLink(Some(id)) => Some((RefAttr::Link, id)),
+            Val::MaybeLink(None) | Val::At(_) | Val::Label(_) => None,
         }
     }
 
@@ -73,19 +76,82 @@ enum Val2 {
     Part(Id),
     PartAt(Id, u8),
     Link(Target),
+    MaybeLink(Option<Id>),
     At(u64),
     Label(String),
 }
 
 impl RefSchema<Id> for Val2 {
     type Attr = RefAttr;
-    const REF_TAGS: &'static [&'static str] = &["Link", "Part", "PartAt"];
+    const REF_TAGS: &'static [&'static str] = &["Link", "MaybeLink", "Part", "PartAt"];
 
     fn ref_target(&self) -> Option<(RefAttr, &Id)> {
         match self {
             Val2::Part(id) | Val2::PartAt(id, _) => Some((RefAttr::Part, id)),
-            Val2::Link(Target::Id(id) | Target::To { to: id }) => Some((RefAttr::Link, id)),
-            Val2::At(_) | Val2::Label(_) => None,
+            Val2::Link(Target::Id(id) | Target::To { to: id }) | Val2::MaybeLink(Some(id)) => {
+                Some((RefAttr::Link, id))
+            }
+            Val2::MaybeLink(None) | Val2::At(_) | Val2::Label(_) => None,
+        }
+    }
+
+    fn kind(attr: RefAttr) -> RefKind {
+        Val::kind(attr)
+    }
+}
+
+/// [`Val`] after a schema change that makes some skipped lines irrelevant:
+/// `Link` also takes `null`, which is not a ref. Same tags, same version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v")]
+enum Val3 {
+    Part(Id),
+    PartAt(Id, u8),
+    Link(Option<Id>),
+    MaybeLink(Option<Id>),
+    At(u64),
+    Label(String),
+}
+
+impl RefSchema<Id> for Val3 {
+    type Attr = RefAttr;
+    const REF_TAGS: &'static [&'static str] = <Val as RefSchema<Id>>::REF_TAGS;
+
+    fn ref_target(&self) -> Option<(RefAttr, &Id)> {
+        match self {
+            Val3::Part(id) | Val3::PartAt(id, _) => Some((RefAttr::Part, id)),
+            Val3::Link(Some(id)) | Val3::MaybeLink(Some(id)) => Some((RefAttr::Link, id)),
+            Val3::Link(None) | Val3::MaybeLink(None) | Val3::At(_) | Val3::Label(_) => None,
+        }
+    }
+
+    fn kind(attr: RefAttr) -> RefKind {
+        Val::kind(attr)
+    }
+}
+
+/// [`Val`] over the wider entity type [`Wide`]: numbers or strings. Same
+/// tags, same version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v")]
+enum WideVal {
+    Part(Wide),
+    PartAt(Wide, u8),
+    Link(Wide),
+    MaybeLink(Option<Wide>),
+    At(u64),
+    Label(String),
+}
+
+impl RefSchema<Wide> for WideVal {
+    type Attr = RefAttr;
+    const REF_TAGS: &'static [&'static str] = <Val as RefSchema<Id>>::REF_TAGS;
+
+    fn ref_target(&self) -> Option<(RefAttr, &Wide)> {
+        match self {
+            WideVal::Part(id) | WideVal::PartAt(id, _) => Some((RefAttr::Part, id)),
+            WideVal::Link(id) | WideVal::MaybeLink(Some(id)) => Some((RefAttr::Link, id)),
+            WideVal::MaybeLink(None) | WideVal::At(_) | WideVal::Label(_) => None,
         }
     }
 
@@ -117,9 +183,17 @@ macro_rules! val_variant {
     };
 }
 
-val_variant!(ValV1, &["Part", "PartAt", "Link"], 1);
-val_variant!(ValMoreTags, &["Part", "PartAt", "Link", "Section"], 0);
-val_variant!(ValShuffledTags, &["Link", "PartAt", "Part", "Link"], 0);
+val_variant!(ValV1, &["Part", "PartAt", "Link", "MaybeLink"], 1);
+val_variant!(
+    ValMoreTags,
+    &["Part", "PartAt", "Link", "MaybeLink", "Section"],
+    0
+);
+val_variant!(
+    ValShuffledTags,
+    &["MaybeLink", "Link", "PartAt", "Part", "Link"],
+    0
+);
 
 type Index = ReverseIndex<Id, Val>;
 type F = Fact<Id, Val, String>;
@@ -298,6 +372,154 @@ fn lines_are_classified_by_tag_then_by_value() {
 }
 
 #[test]
+fn a_ref_tagged_value_that_is_not_a_ref_is_irrelevant() {
+    let lines = vec![
+        line(&assert(1, Val::MaybeLink(None))),
+        line(&assert(1, Val::MaybeLink(Some(10)))),
+        line(&retract(2, Val::MaybeLink(None))),
+    ];
+    let (_dir, path, p) = stream_of(&lines);
+    let index = Index::build(&path).unwrap();
+
+    assert_eq!(index.targets().copied().collect::<Vec<_>>(), [10]);
+    assert_eq!(
+        history(&index, 10),
+        vec![(1, Val::MaybeLink(Some(10)), true, vec![p[1]])]
+    );
+    assert_eq!(index.indexed(), 1);
+    assert!(index.skipped().is_empty());
+}
+
+/// A value type over `String` entities, to look up by `&str`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v")]
+enum NamedVal {
+    Part(String),
+    Name(String),
+}
+
+impl RefSchema<String> for NamedVal {
+    type Attr = RefAttr;
+    const REF_TAGS: &'static [&'static str] = &["Part"];
+
+    fn ref_target(&self) -> Option<(RefAttr, &String)> {
+        match self {
+            NamedVal::Part(child) => Some((RefAttr::Part, child)),
+            NamedVal::Name(_) => None,
+        }
+    }
+
+    fn kind(attr: RefAttr) -> RefKind {
+        Val::kind(attr)
+    }
+}
+
+#[test]
+fn lookups_borrow_the_entity_type() {
+    let named = |entity: &str, value: NamedVal| {
+        Fact::new(
+            entity.to_owned(),
+            value,
+            TS.parse().unwrap(),
+            "alice".to_owned(),
+            Operation::Assert,
+        )
+    };
+    let facts = [
+        named("parent", NamedVal::Part("child".into())),
+        named("child", NamedVal::Name("c".into())),
+    ];
+    let lines: Vec<String> = facts
+        .iter()
+        .map(|fact| format!("{}\n", fact.to_line().unwrap()))
+        .collect();
+    let (_dir, path, _) = stream_of(&lines);
+    let index = ReverseIndex::<String, NamedVal>::build(&path).unwrap();
+    let parent = "parent".to_owned();
+
+    let child: &str = "child";
+    let live: Vec<&String> = index.refs_to(child).map(|r| r.source).collect();
+    assert_eq!(live, ["parent"]);
+    assert_eq!(index.ref_history(child).count(), 1);
+    assert_eq!(index.owner(child), Owner::One(&parent));
+    let read = index.read_referrers::<String, str>(&path, child).unwrap();
+    assert_eq!(
+        read.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+        [facts[0].clone()]
+    );
+    assert!(index.refs_to("nobody").next().is_none());
+
+    let child = "child".to_owned();
+    assert_eq!(index.refs_to(&child).count(), 1);
+    assert_eq!(index.ref_history(&child).count(), 1);
+    assert_eq!(index.owner(&child), Owner::One(&parent));
+    assert_eq!(
+        index
+            .read_referrers::<String, _>(&path, &child)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// serde's derived adjacently tagged enums also accept the sequence form
+/// `[tag, content]`, so `Attr<Val>`, and with it `RefIndex`, decodes such
+/// attributes.
+#[test]
+fn probe_an_adjacently_tagged_value_also_decodes_from_a_sequence() {
+    assert_eq!(
+        serde_json::from_str::<Val>(r#"["Part",10]"#).unwrap(),
+        Val::Part(10)
+    );
+    assert_eq!(
+        serde_json::from_str::<Val>(r#"["PartAt",[10,5]]"#).unwrap(),
+        Val::PartAt(10, 5)
+    );
+}
+
+#[test]
+fn a_ref_in_sequence_form_is_indexed_like_ref_index_sees_it() {
+    let lines = vec![
+        // 0: a ref in sequence form: indexed.
+        format!("[1,[\"Part\",10],\"{TS}\",\"bob\",\"Assert\"]\n"),
+        // 1: a non-ref value in sequence form: irrelevant.
+        format!("[1,[\"At\",3],\"{TS}\",\"bob\",\"Assert\"]\n"),
+        // 2: a ref tag whose payload does not decode, in sequence form:
+        // irrelevant, as it is not an open fact either.
+        format!("[1,[\"Part\",\"x\"],\"{TS}\",\"bob\",\"Assert\"]\n"),
+        // 3: a ref in sequence form with a bad timestamp: irrelevant.
+        "[1,[\"Part\",10],\"yesterday\",\"bob\",\"Assert\"]\n".to_owned(),
+    ];
+    let (_dir, path, p) = stream_of(&lines);
+    let index = Index::build(&path).unwrap();
+
+    assert_eq!(
+        history(&index, 10),
+        vec![(1, Val::Part(10), true, vec![p[0]])]
+    );
+    assert_eq!(index.indexed(), 1);
+    assert!(index.skipped().is_empty());
+    assert_eq!(index.owner(&10), Owner::One(&1));
+
+    let mut refs = RefIndex::<Id, Val>::new();
+    FactStreamReader::<Id, Attr<Val>, String>::open(&path)
+        .unwrap()
+        .filter_map(Result::ok)
+        .for_each(|fact| refs.observe_open(&fact));
+    assert_eq!(refs.owner(&10), Owner::One(&1));
+
+    let read = ok_facts(index.read_referrers(&path, &10).unwrap());
+    let bob = Fact::new(
+        1,
+        Val::Part(10),
+        TS.parse().unwrap(),
+        "bob".to_owned(),
+        Operation::Assert,
+    );
+    assert_eq!(read, vec![bob]);
+}
+
+#[test]
 fn schema_version_defaults_to_zero() {
     assert_eq!(<Val as RefSchema<Id>>::SCHEMA_VERSION, 0);
     assert_eq!(<ValV1 as RefSchema<Id>>::SCHEMA_VERSION, 1);
@@ -465,6 +687,80 @@ fn read_referrers_of_a_line_rewritten_in_place_is_moved() {
     );
 }
 
+/// The last line of a referrer decides its liveness, so an in-place rewrite
+/// that flips its operation (same source and value) is caught too.
+#[test]
+fn read_referrers_of_a_last_line_whose_operation_was_rewritten_is_moved() {
+    let (_dir, path) = long_stream(&assert(1, Val::Link(10)));
+    let index = Index::build(&path).unwrap();
+    assert_eq!(live(&index, 10).len(), 1);
+    let text = std::fs::read_to_string(&path).unwrap();
+    // Same length: one byte off the provenance, one onto the operation.
+    let rewritten = text.replacen("\"alice\",\"Assert\"", "\"alic\",\"Retract\"", 1);
+    assert_eq!(rewritten.len(), text.len());
+    std::fs::write(&path, rewritten).unwrap();
+
+    let read = index.read_referrers::<String, _>(&path, &10);
+    assert!(
+        matches!(read, Err(IndexError::Stale(Staleness::Moved { at })) if at == pos(0)),
+        "{read:?}"
+    );
+}
+
+/// Only the last line is checked: an earlier line of a referrer may have
+/// either operation.
+#[test]
+fn read_referrers_checks_the_operation_of_the_last_line_only() {
+    let facts = [
+        assert(1, Val::Link(10)),
+        retract(1, Val::Link(10)),
+        assert(1, Val::Link(10)),
+        retract(2, Val::Part(10)),
+    ];
+    let lines: Vec<String> = facts.iter().map(line).collect();
+    let (_dir, path, _) = stream_of(&lines);
+    let index = Index::build(&path).unwrap();
+    assert_eq!(ok_facts(index.read_referrers(&path, &10).unwrap()), facts);
+}
+
+/// As for the entity index: a rewrite outside the anchor window that leaves
+/// an indexed position mid-line fails the read.
+#[test]
+fn read_referrers_of_a_position_that_is_no_longer_a_line_start_is_moved() {
+    let with = |source: Id, provenance: &str| {
+        let fact = Fact::new(
+            source,
+            Val::Link(10),
+            TS.parse().unwrap(),
+            provenance.to_owned(),
+            Operation::Assert,
+        );
+        format!("{}\n", fact.to_line().unwrap())
+    };
+    let (first, second) = (with(1, "alice"), with(2, "alice"));
+    let mut lines = vec![first.clone(), second.clone()];
+    lines.extend((0..100).map(|n| line(&assert(3, Val::At(n)))));
+    let (_dir, path, p) = stream_of(&lines);
+    assert!(file_len(&path).offset() > ANCHOR_WINDOW + (first.len() + second.len()) as u64);
+    let index = Index::build(&path).unwrap();
+    let shifted = p[1];
+
+    // Same length, but the second line now starts one byte later; the
+    // first still has its source and value.
+    let rewrite = format!("{}{}", with(1, "alicex"), with(2, "alic"));
+    assert_eq!(rewrite.len(), first.len() + second.len());
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[..rewrite.len()].copy_from_slice(rewrite.as_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(index.clone().update(&path).unwrap(), extended(0, 0, false));
+
+    let read = index.read_referrers::<String, _>(&path, &10);
+    assert!(
+        matches!(read, Err(IndexError::Stale(Staleness::Moved { at })) if at == shifted),
+        "{read:?}"
+    );
+}
+
 // ----------------------------------------------------------------------
 // The sidecar
 // ----------------------------------------------------------------------
@@ -495,7 +791,7 @@ fn sidecar_is_the_documented_json_object() {
             "version": 1,
             "entity_type": std::any::type_name::<Id>(),
             "value_type": std::any::type_name::<Val>(),
-            "ref_tags": ["Link", "Part", "PartAt"],
+            "ref_tags": ["Link", "MaybeLink", "Part", "PartAt"],
             "schema_version": 0,
             "end": end,
             "anchor": {"len": end, "fnv1a64": fnv1a64(&bytes)},
@@ -530,6 +826,83 @@ fn save_and_load_round_trip_with_identical_bytes() {
     assert_eq!(
         std::fs::read(&resaved).unwrap(),
         std::fs::read(&sidecar).unwrap()
+    );
+}
+
+/// A stream for the golden sidecar test: a plain and a component ref to one
+/// target, CRLF, a junk line, a blank line, an unknown attribute, a
+/// component ref with a tuple payload to another target, a retract, and a
+/// torn tail.
+const GOLDEN_STREAM: &str = concat!(
+    r#"[2,{"t":"Link","v":10},"2024-01-15T10:00:00Z","alice","Assert"]"#,
+    "\n",
+    r#"[1,{"t":"Part","v":10},"2024-01-15T10:00:00Z","alice","Assert"]"#,
+    "\r\n",
+    "junk\n",
+    "\n",
+    r#"[1,{"t":"Mood","v":"calm"},"2024-01-15T10:00:00Z","bob","Assert"]"#,
+    "\n",
+    r#"[3,{"t":"PartAt","v":[11,2]},"2024-01-15T10:00:00Z","bob","Assert"]"#,
+    "\n",
+    r#"[1,{"t":"Part","v":10},"2024-01-15T10:00:00Z","alice","Retract"]"#,
+    "\n",
+    r#"[4,{"t":"Part","v":11},"#,
+);
+
+/// The end of the complete lines of [`GOLDEN_STREAM`].
+const GOLDEN_END: usize = 334;
+
+/// The exact sidecar bytes for [`GOLDEN_STREAM`]. Pinned so that a change
+/// of the sidecar code cannot change the file format.
+fn golden_sidecar() -> String {
+    format!(
+        concat!(
+            r#"{{"format":"stainless-facts/reverse-index","version":1,"#,
+            r#""entity_type":"{}","value_type":"{}","#,
+            r#""ref_tags":["Link","MaybeLink","Part","PartAt"],"schema_version":0,"#,
+            r#""end":334,"anchor":{{"len":334,"fnv1a64":10707978140171933758}},"#,
+            r#""indexed":4,"skipped":[129],"#,
+            r#""entries":[[10,[[2,{{"t":"Link","v":10}},true,[0]],"#,
+            r#"[1,{{"t":"Part","v":10}},false,[64,269]]]],"#,
+            r#"[11,[[3,{{"t":"PartAt","v":[11,2]}},true,[201]]]]]}}"#,
+        ),
+        std::any::type_name::<Id>(),
+        std::any::type_name::<Val>(),
+    )
+}
+
+#[test]
+fn sidecar_bytes_are_pinned_by_a_golden_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("facts.stream");
+    std::fs::write(&path, GOLDEN_STREAM).unwrap();
+    let index = Index::build(&path).unwrap();
+    let sidecar = Index::sidecar_path(&path);
+    index.save(&sidecar).unwrap();
+
+    assert_eq!(index.end(), pos(GOLDEN_END));
+    assert_eq!(
+        fnv1a64(&GOLDEN_STREAM.as_bytes()[..GOLDEN_END]),
+        10_707_978_140_171_933_758
+    );
+    let written = String::from_utf8(std::fs::read(&sidecar).unwrap()).unwrap();
+    assert_eq!(written, golden_sidecar());
+    assert_eq!(index.sidecar_bytes().unwrap(), golden_sidecar().as_bytes());
+}
+
+#[test]
+fn load_then_save_reproduces_the_golden_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("facts.stream");
+    let sidecar = Index::sidecar_path(&path);
+    std::fs::write(&sidecar, golden_sidecar()).unwrap();
+
+    let loaded = Index::load(&sidecar).unwrap();
+    let resaved = dir.path().join("resaved.vaet");
+    loaded.save(&resaved).unwrap();
+    assert_eq!(
+        std::fs::read(&resaved).unwrap(),
+        golden_sidecar().into_bytes()
     );
 }
 
@@ -583,7 +956,7 @@ fn load_rejects_another_value_type_ref_tags_or_schema_version() {
         load_edited(|j| j["ref_tags"] = serde_json::json!(["Part"])),
         "ref_tags",
         r#"["Part"]"#,
-        r#"["Link","Part","PartAt"]"#,
+        r#"["Link","MaybeLink","Part","PartAt"]"#,
     );
     assert_header_mismatch(
         load_edited(|j| j["schema_version"] = 7.into()),
@@ -609,8 +982,8 @@ fn load_rejects_another_value_type_ref_tags_or_schema_version() {
     assert_header_mismatch(
         load_edited_as::<ValMoreTags>(|j| relabel(j, std::any::type_name::<ValMoreTags>())),
         "ref_tags",
-        r#"["Link","Part","PartAt"]"#,
-        r#"["Link","Part","PartAt","Section"]"#,
+        r#"["Link","MaybeLink","Part","PartAt"]"#,
+        r#"["Link","MaybeLink","Part","PartAt","Section"]"#,
     );
     // Order and duplicates in REF_TAGS do not matter.
     let shuffled =
@@ -728,7 +1101,11 @@ fn header_mismatch_and_schema_changed_display_readably() {
     );
     assert_eq!(
         Staleness::SchemaChanged { at: pos(9) }.to_string(),
-        "the skipped line at byte 9 now decodes with the value type"
+        "the skipped line at byte 9 is no longer skipped, so the schema changed"
+    );
+    assert_eq!(
+        Staleness::Moved { at: pos(9) }.to_string(),
+        "the line at byte 9 is no longer what the index lists there"
     );
 }
 
@@ -772,20 +1149,124 @@ fn open_or_build_builds_saves_and_then_updates() {
 // Schema evolution (D7)
 // ----------------------------------------------------------------------
 
-/// Index `stream` with [`Val`], save it, relabel the sidecar as written for
-/// [`Val2`] (as if `Val` had evolved into it) and load it.
-fn load_as_val2(stream: &Path) -> ReverseIndex<Id, Val2> {
+/// Index `stream` with `ReverseIndex<Id, Val>`, save it, relabel the
+/// sidecar as written for `ReverseIndex<E2, V2>` (as if the types had
+/// evolved into them) and load it.
+fn load_as<E2, V2>(stream: &Path) -> ReverseIndex<E2, V2>
+where
+    E2: Serialize + serde::de::DeserializeOwned + Eq + std::hash::Hash + Clone,
+    V2: RefSchema<E2> + Serialize + serde::de::DeserializeOwned + Eq + Clone,
+{
     let sidecar = Index::sidecar_path(stream);
     Index::build(stream).unwrap().save(&sidecar).unwrap();
     let text = std::fs::read_to_string(&sidecar).unwrap();
-    let field = |name: &str| format!(r#""value_type":"{name}""#);
-    let relabelled = text.replace(
-        &field(std::any::type_name::<Val>()),
-        &field(std::any::type_name::<Val2>()),
-    );
+    let field = |key: &str, name: &str| format!(r#""{key}":"{name}""#);
+    let relabelled = text
+        .replace(
+            &field("entity_type", std::any::type_name::<Id>()),
+            &field("entity_type", std::any::type_name::<E2>()),
+        )
+        .replace(
+            &field("value_type", std::any::type_name::<Val>()),
+            &field("value_type", std::any::type_name::<V2>()),
+        );
     assert_ne!(relabelled, text);
     std::fs::write(&sidecar, relabelled).unwrap();
-    ReverseIndex::<Id, Val2>::load(&sidecar).unwrap()
+    ReverseIndex::<E2, V2>::load(&sidecar).unwrap()
+}
+
+/// [`load_as`] with [`Val2`].
+fn load_as_val2(stream: &Path) -> ReverseIndex<Id, Val2> {
+    load_as::<Id, Val2>(stream)
+}
+
+/// A skipped line that now decodes to a value that is not a ref also
+/// rebuilds: one rebuild, after which the entries are as before and only
+/// the skipped lines changed.
+#[test]
+fn a_skipped_line_that_now_decodes_to_a_non_ref_rebuilds_with_the_same_entries() {
+    let lines = vec![
+        line(&assert(1, Val::Part(10))),
+        format!("[2,{{\"t\":\"Link\",\"v\":null}},\"{TS}\",\"bob\",\"Assert\"]\n"),
+    ];
+    let (_dir, path, p) = stream_of(&lines);
+    let old = Index::build(&path).unwrap();
+    assert_eq!(old.skipped(), &[p[1]]);
+
+    let mut evolved = load_as::<Id, Val3>(&path);
+    let update = evolved.update(&path).unwrap();
+    assert_eq!(
+        update,
+        Update::Rebuilt {
+            reason: Staleness::SchemaChanged { at: p[1] },
+            indexed: 1,
+            skipped: 0
+        }
+    );
+    assert_eq!(evolved, ReverseIndex::<Id, Val3>::build(&path).unwrap());
+    assert!(evolved.skipped().is_empty());
+    assert_eq!(
+        evolved
+            .ref_history(&10)
+            .map(|r| (*r.source, r.live, r.positions.to_vec()))
+            .collect::<Vec<_>>(),
+        old.ref_history(&10)
+            .map(|r| (*r.source, r.live, r.positions.to_vec()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(evolved.update(&path).unwrap(), extended(0, 0, false));
+}
+
+#[test]
+fn a_wider_entity_type_rebuilds_with_schema_changed() {
+    let lines = vec![
+        line(&assert(1, Val::Part(10))),
+        format!("[\"e\",{{\"t\":\"Part\",\"v\":10}},\"{TS}\",\"bob\",\"Assert\"]\n"),
+        "junk\n".to_owned(),
+    ];
+    let (_dir, path, p) = stream_of(&lines);
+    assert_eq!(Index::build(&path).unwrap().skipped(), &[p[1], p[2]]);
+
+    let mut wide = load_as::<Wide, WideVal>(&path);
+    assert_eq!(wide.ref_history(&Wide::Num(10)).count(), 1);
+    let update = wide.update(&path).unwrap();
+    assert_eq!(
+        update,
+        Update::Rebuilt {
+            reason: Staleness::SchemaChanged { at: p[1] },
+            indexed: 2,
+            skipped: 1
+        }
+    );
+    assert_eq!(wide, ReverseIndex::<Wide, WideVal>::build(&path).unwrap());
+    let sources: Vec<Wide> = wide
+        .refs_to(&Wide::Num(10))
+        .map(|r| r.source.clone())
+        .collect();
+    assert_eq!(sources, [Wide::Num(1), Wide::Str("e".into())]);
+}
+
+/// The anchor is checked first: a stale stream rebuilds for that reason,
+/// without re-checking the skipped lines.
+#[test]
+fn the_skipped_recheck_is_not_run_when_the_stream_is_already_stale() {
+    let lines = vec![
+        line(&assert(1, Val::Part(10))),
+        format!("[2,{{\"t\":\"Link\",\"v\":{{\"to\":10}}}},\"{TS}\",\"bob\",\"Assert\"]\n"),
+    ];
+    let (_dir, path, _) = stream_of(&lines);
+    let mut evolved = load_as_val2(&path);
+    let end = evolved.end();
+
+    // Same length, a byte changed inside the anchor window.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replacen("[1,", "[3,", 1)).unwrap();
+    let update = evolved.update(&path).unwrap();
+    assert!(
+        matches!(update, Update::Rebuilt { reason: Staleness::Replaced { end: e }, .. } if e == end),
+        "{update:?}"
+    );
+    assert_eq!(evolved, ReverseIndex::<Id, Val2>::build(&path).unwrap());
 }
 
 #[test]
@@ -889,6 +1370,9 @@ enum Item {
     Fact(F),
     /// The same fact with `v` before `t` in the attribute.
     VFirst(F),
+    /// The same fact with the attribute in sequence form, `[t, v]`, which
+    /// serde's adjacently tagged enums also accept.
+    SeqForm(F),
     /// An attribute this schema does not know, with a non-ref tag.
     Unknown(Id),
     /// A `Link` with an object payload: [`Val`] cannot decode it, [`Val2`]
@@ -921,6 +1405,16 @@ impl Item {
                     attr["t"]
                 )
             }
+            Item::SeqForm(fact) => {
+                let attr = serde_json::to_value(fact.value()).unwrap();
+                let op = serde_json::to_value(fact.operation()).unwrap();
+                format!(
+                    "[{},[{},{}],\"{TS}\",\"alice\",{op}]",
+                    fact.entity(),
+                    attr["t"],
+                    attr["v"]
+                )
+            }
             Item::Unknown(e) => {
                 format!("[{e},{{\"t\":\"Mood\",\"v\":\"calm\"}},\"{TS}\",\"bob\",\"Assert\"]")
             }
@@ -948,6 +1442,7 @@ impl Item {
             self,
             Item::Fact(_)
                 | Item::VFirst(_)
+                | Item::SeqForm(_)
                 | Item::Unknown(_)
                 | Item::NewLink(..)
                 | Item::BadRef(_)
@@ -964,6 +1459,7 @@ fn fact() -> impl Strategy<Value = F> {
         3 => id().prop_map(Val::Part),
         2 => (id(), 0..2u8).prop_map(|(id, n)| Val::PartAt(id, n)),
         3 => id().prop_map(Val::Link),
+        1 => prop::option::of(id()).prop_map(Val::MaybeLink),
         1 => (0..3u64).prop_map(Val::At),
         1 => (0..2u8).prop_map(|n| Val::Label(format!("l{n}"))),
     ];
@@ -981,6 +1477,7 @@ fn item() -> impl Strategy<Value = Item> {
     prop_oneof![
         10 => fact().prop_map(Item::Fact),
         2 => fact().prop_map(Item::VFirst),
+        2 => fact().prop_map(Item::SeqForm),
         1 => id().prop_map(Item::Unknown),
         1 => (id(), id()).prop_map(|(e, to)| Item::NewLink(e, to)),
         1 => id().prop_map(Item::BadRef),
@@ -1056,7 +1553,7 @@ fn render((lines, torn): &Stream) -> (Vec<u8>, Model) {
         bytes.extend(item.body().into_bytes());
         bytes.extend_from_slice(if *crlf { b"\r\n" } else { b"\n" });
         match item {
-            Item::Fact(fact) | Item::VFirst(fact) => model.add(at, fact),
+            Item::Fact(fact) | Item::VFirst(fact) | Item::SeqForm(fact) => model.add(at, fact),
             Item::Unknown(_) | Item::Untagged(_) | Item::Blank => {}
             Item::NewLink(..)
             | Item::BadRef(_)
@@ -1424,6 +1921,61 @@ proptest! {
         prop_assert_eq!(&index, &full);
         prop_assert_eq!(index.sidecar_bytes().unwrap(), full.sidecar_bytes().unwrap());
     }
+}
+
+/// An entity holding an integer wider than 64 bits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+enum BigId {
+    Position(u128),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v")]
+enum BigVal {
+    Part(BigId),
+}
+
+impl RefSchema<BigId> for BigVal {
+    type Attr = RefAttr;
+    const REF_TAGS: &'static [&'static str] = &["Part"];
+
+    fn ref_target(&self) -> Option<(RefAttr, &BigId)> {
+        match self {
+            BigVal::Part(id) => Some((RefAttr::Part, id)),
+        }
+    }
+
+    fn kind(attr: RefAttr) -> RefKind {
+        Val::kind(attr)
+    }
+}
+
+#[test]
+fn entities_and_values_wider_than_64_bits_load_and_are_not_rebuilt() {
+    let (parent, child) = (BigId::Position(BIG), BigId::Position(BIG + 1));
+    let fact = Fact::new(
+        parent.clone(),
+        BigVal::Part(child.clone()),
+        TS.parse().unwrap(),
+        "alice".to_owned(),
+        Operation::Assert,
+    );
+    let (_dir, path, _) = stream_of(&[format!("{}\n", fact.to_line().unwrap())]);
+    let sidecar = ReverseIndex::<BigId, BigVal>::sidecar_path(&path);
+    let index = ReverseIndex::<BigId, BigVal>::build(&path).unwrap();
+    assert_eq!(index.owner(&child), Owner::One(&parent));
+    index.save(&sidecar).unwrap();
+
+    assert_eq!(
+        ReverseIndex::<BigId, BigVal>::load(&sidecar).unwrap(),
+        index
+    );
+    let (opened_index, opened) = ReverseIndex::<BigId, BigVal>::open_or_build(&path).unwrap();
+    assert!(
+        matches!(opened, Opened::Updated { update, save: Saved::NotNeeded } if update == extended(0, 0, false)),
+        "{opened:?}"
+    );
+    assert_eq!(opened_index, index);
 }
 
 /// A missing sidecar is `NotFound`, like the entity index.

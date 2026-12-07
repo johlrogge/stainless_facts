@@ -10,10 +10,11 @@
 use super::{IndexError, Opened, Saved, Staleness, Unusable, Update};
 use crate::io::{atomic, lines_at, LineCursor, ReadError};
 use crate::StreamPosition;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value as JsonValue};
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -173,10 +174,97 @@ struct SidecarIn<S> {
     entries: S,
 }
 
-/// Check the sidecar header: a JSON object with `K`'s format, version and
-/// kind-specific fields.
-fn check_header<K: IndexKind>(json: &JsonValue) -> Result<(), IndexError> {
-    let header = json.as_object().ok_or(IndexError::NotAnIndex)?;
+/// The top-level fields of a sidecar other than `entries` and `skipped`,
+/// which are skipped unparsed, or `None` if the sidecar is JSON but not an
+/// object.
+///
+/// The header is read on its own, rather than by parsing the whole sidecar
+/// into a [`JsonValue`], because without serde_json's `arbitrary_precision`
+/// a `JsonValue` turns an integer wider than 64 bits into a float. The
+/// entries are then decoded straight from the bytes, so such an integer in
+/// an entity or a value still decodes.
+struct HeaderFields(Option<Map<String, JsonValue>>);
+
+impl<'de> Deserialize<'de> for HeaderFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(HeaderVisitor)
+    }
+}
+
+struct HeaderVisitor;
+
+impl<'de> Visitor<'de> for HeaderVisitor {
+    type Value = HeaderFields;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<HeaderFields, A::Error> {
+        let mut header = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "entries" || key == "skipped" {
+                map.next_value::<IgnoredAny>()?;
+            } else {
+                let value = map.next_value::<JsonValue>()?;
+                header.insert(key, value);
+            }
+        }
+        Ok(HeaderFields(Some(header)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<HeaderFields, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(HeaderFields(None))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<HeaderFields, E> {
+        Ok(HeaderFields(None))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<HeaderFields, E> {
+        Ok(HeaderFields(None))
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<HeaderFields, E> {
+        Ok(HeaderFields(None))
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<HeaderFields, E> {
+        Ok(HeaderFields(None))
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<HeaderFields, E> {
+        Ok(HeaderFields(None))
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<HeaderFields, E> {
+        Ok(HeaderFields(None))
+    }
+}
+
+/// Check the header field `entity_type`: [`IndexError::NotAnIndex`] if it
+/// is missing or not a string, [`IndexError::EntityTypeMismatch`] if it is
+/// not `E`'s [`type_name`](std::any::type_name).
+pub(crate) fn check_entity_type<E>(header: &Map<String, JsonValue>) -> Result<(), IndexError> {
+    let expected = std::any::type_name::<E>();
+    let found = header
+        .get("entity_type")
+        .and_then(JsonValue::as_str)
+        .ok_or(IndexError::NotAnIndex)?;
+    if found != expected {
+        return Err(IndexError::EntityTypeMismatch {
+            found: found.to_owned(),
+            expected: expected.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Check the sidecar header: a JSON object (`None` if the sidecar is not
+/// one) with `K`'s format, version and kind-specific fields.
+fn check_header<K: IndexKind>(header: Option<&Map<String, JsonValue>>) -> Result<(), IndexError> {
+    let header = header.ok_or(IndexError::NotAnIndex)?;
     if header.get("format").and_then(JsonValue::as_str) != Some(K::FORMAT) {
         return Err(IndexError::NotAnIndex);
     }
@@ -261,9 +349,10 @@ impl<K: IndexKind> Sidecar<K> {
     /// (duplicates), then consistency.
     pub(super) fn load(sidecar: &Path) -> Result<Self, IndexError> {
         let bytes = fs::read(sidecar)?;
-        let json: JsonValue = serde_json::from_slice(&bytes)?;
-        check_header::<K>(&json)?;
-        let stored: SidecarIn<K::Stored> = serde_json::from_value(json)?;
+        // The whole sidecar is parsed here, so invalid JSON fails first.
+        let HeaderFields(header) = serde_json::from_slice(&bytes)?;
+        check_header::<K>(header.as_ref())?;
+        let stored: SidecarIn<K::Stored> = serde_json::from_slice(&bytes)?;
         let index = Self {
             entries: K::from_stored(stored.entries)?,
             end: stored.end,
@@ -494,13 +583,17 @@ impl<K: IndexKind> Sidecar<K> {
             Err(ReadError::Deserialization(e)) => return Err(IndexError::Json(e)),
         };
 
+        // Irrelevant lines are not kept: applying them would do nothing.
         let mut lines = Vec::new();
         while cursor.position().offset() < len {
             let Some(line) = cursor.next_line_with_start() else {
                 break;
             };
             let (start, line) = line?;
-            lines.push((StreamPosition::from_offset(start), K::classify(line)));
+            match K::classify(line) {
+                Class::Irrelevant => {}
+                class => lines.push((StreamPosition::from_offset(start), class)),
+            }
         }
         let end = cursor.position();
         let anchor = if end == self.end {
