@@ -66,10 +66,6 @@ pub(crate) enum Class<L> {
     /// The line is added to the entries, as `L`.
     Indexed(L),
     /// The line is understood but not this index's business.
-    #[expect(
-        dead_code,
-        reason = "constructed by the reverse index (ADR-006, pass P2c)"
-    )]
     Irrelevant,
     /// The line cannot be classified; its position is recorded in
     /// `skipped` and re-checked after a load.

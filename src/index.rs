@@ -1,4 +1,5 @@
-//! An index from entity to the positions of its lines in a fact stream.
+//! Indexes from entity, or from ref target, to the positions of lines in
+//! a fact stream.
 //!
 //! An [`EntityIndex`] lets a reader fetch the facts of one entity without
 //! scanning the whole stream: [`EntityIndex::read`] seeks straight to that
@@ -49,6 +50,17 @@
 //! [`std::any::type_name`]), or whose fields contradict each other, is not
 //! loaded.
 //!
+//! # Reverse index
+//!
+//! A [`ReverseIndex`] (Datomic's VAET, for refs only) answers "who refers
+//! to this entity?" from memory: for each ref target it lists the
+//! referring entities and their ref values, with liveness and the
+//! positions of their lines. It is built, updated, checked and saved like
+//! the entity index, in its own sidecar (`<stream>.vaet`), and also
+//! records the value type, the ref tags and
+//! [`RefSchema::SCHEMA_VERSION`](crate::RefSchema::SCHEMA_VERSION), so a
+//! sidecar written for another schema is rebuilt.
+//!
 //! # Subtrees
 //!
 //! [`read_subtree`] reads an entity and everything it owns through
@@ -62,9 +74,11 @@
 //! `tokio::task::spawn_blocking`.
 
 mod entities;
+mod reverse;
 mod sidecar;
 
 pub use entities::{read_subtree, EntityIndex, Subtree};
+pub use reverse::{Referrer, ReverseIndex};
 
 use crate::StreamPosition;
 use std::io;
@@ -106,9 +120,22 @@ pub enum Staleness {
     /// Found by [`EntityIndex::read`] and
     /// [`read_subtree`], which check each line they read; not by
     /// [`EntityIndex::update`], which only checks the anchor window.
+    ///
+    /// For a [`ReverseIndex`], found by
+    /// [`read_referrers`](ReverseIndex::read_referrers): a line it lists
+    /// for a referrer no longer has that referrer's source and value.
     #[non_exhaustive]
     Moved {
         /// The line that changed.
+        at: StreamPosition,
+    },
+    /// A line a [`ReverseIndex`] recorded as skipped now classifies with
+    /// its value type (for example, a ref attribute's payload that did not
+    /// decode now does), so the value type, or the entity type, changed
+    /// since the index was built.
+    #[non_exhaustive]
+    SchemaChanged {
+        /// The first skipped line that now classifies.
         at: StreamPosition,
     },
 }
@@ -134,6 +161,11 @@ impl std::fmt::Display for Staleness {
             Staleness::Moved { at } => write!(
                 f,
                 "the line at byte {} belongs to another entity",
+                at.offset()
+            ),
+            Staleness::SchemaChanged { at } => write!(
+                f,
+                "the skipped line at byte {} now decodes with the value type",
                 at.offset()
             ),
         }
@@ -190,7 +222,7 @@ impl Update {
 }
 
 /// An error from building, updating or reading through an
-/// [`EntityIndex`].
+/// [`EntityIndex`] or a [`ReverseIndex`].
 ///
 /// New variants, and new fields in a struct variant, may be added in minor
 /// releases, so a `match` needs a wildcard arm and struct variant patterns
@@ -205,8 +237,8 @@ pub enum IndexError {
     #[error("Invalid index JSON: {0}")]
     Json(#[from] serde_json::Error),
 
-    /// The index file is JSON, but not an entity index.
-    #[error("Not an entity index")]
+    /// The index file is JSON, but not the index this reader expects (its `format` differs, or a required header field is missing).
+    #[error("Not an index of this kind")]
     NotAnIndex,
 
     /// The index file has a format version this crate does not read.
@@ -218,6 +250,23 @@ pub enum IndexError {
     #[error("Index was built for entity type {found}, not {expected}")]
     #[non_exhaustive]
     EntityTypeMismatch { found: String, expected: String },
+
+    /// A header field of the index file, other than the entity type
+    /// ([`EntityTypeMismatch`](Self::EntityTypeMismatch)), does not match
+    /// this reader: for a [`ReverseIndex`], the `value_type`, `ref_tags` or
+    /// `schema_version`. `found` and `expected` are the field's values as
+    /// JSON, except that a string where a string is expected is given as
+    /// it is, without quotes.
+    #[error("Index header field {field} is {found}, expected {expected}")]
+    #[non_exhaustive]
+    HeaderMismatch {
+        /// The name of the header field.
+        field: &'static str,
+        /// The value in the index file.
+        found: String,
+        /// The value this reader writes.
+        expected: String,
+    },
 
     /// The index file lists the same entity twice.
     #[error("Index lists an entity more than once")]
@@ -1922,6 +1971,12 @@ mod tests {
             prop_assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_bytes);
         }
     }
+
+    // ------------------------------------------------------------------
+    // The reverse index (VAET)
+    // ------------------------------------------------------------------
+
+    mod reverse;
 
     // ------------------------------------------------------------------
     // read_subtree
