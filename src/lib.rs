@@ -36,7 +36,10 @@ mod ledger;
 
 // Entity folding (ADR-005) - core, no feature needed
 pub mod fold;
-pub use fold::{Claim, EntityStatus, FoldPolicy, Folding, FoldingCheckpoint};
+pub use fold::{
+    retract_folded, AttrKey, AttrRule, Claim, EntityStatus, FoldKey, FoldPolicy, FoldedAttr,
+    FoldedEntity, FoldedLive, Folding, FoldingCheckpoint, Lineage, Origin, Projection,
+};
 
 // Prune planning (ADR-004) - core, no feature needed
 pub mod prune;

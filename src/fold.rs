@@ -42,6 +42,27 @@
 //! [`Attr::Unknown`] values are never absorb edges: a reader that cannot
 //! decode an attribute cannot see a ref in it.
 //!
+//! # Views
+//!
+//! [`Folding::view`] reads a head's class as one entity, computed on read.
+//! Values are grouped by attribute, the [`AttrKey`] of each value: your
+//! [`FoldKey`] for a known value, the tag for an unknown one.
+//! [`FoldPolicy::rule`] gives each attribute an [`AttrRule`] with two
+//! independent axes:
+//!
+//! - [`Lineage`] decides which members contribute: all of them
+//!   ([`Merge`](Lineage::Merge)), the head's own if it has any
+//!   ([`KeepTarget`](Lineage::KeepTarget)), or only the head's
+//!   ([`Drop`](Lineage::Drop));
+//! - [`Projection`] decides which value is
+//!   [`current`](FoldedAttr::current): `Latest`, `Earliest` or `Union`.
+//!
+//! Each [`FoldedLive`] value lists its [`Origin`]s: the members it is live
+//! on, with their own stamps and sources. Stamps compare across entities,
+//! so a view reads as if every contributing assert had been made on one
+//! entity. Retracts do not: remove a value with one Retract per origin,
+//! which [`retract_folded`] writes.
+//!
 //! # Checkpoints
 //!
 //! A `Folding` serializes as a [`FoldingCheckpoint`]: the per-entity
@@ -116,37 +137,50 @@ use std::fmt;
 use std::hash::Hash;
 
 type AttrPredicate<A> = Box<dyn Fn(A) -> bool + Send + Sync>;
+type RuleFn<K> = dyn Fn(&AttrKey<K>) -> AttrRule + Send + Sync;
 
-/// How a [`Folding`] reads absorb edges; see the
+/// How a [`Folding`] reads absorb edges and folds attributes; see the
 /// [module docs](crate::fold).
 ///
-/// `A` is the value type's [`RefSchema::Attr`]. The default absorbs
-/// nothing, so nothing folds. Built with chained calls, so options can be
-/// added without breaking callers.
-pub struct FoldPolicy<A> {
+/// `A` is the value type's [`RefSchema::Attr`]. `K` is the attribute key
+/// views group values by (see [`FoldKey`]); the default `()` puts every
+/// known attribute under one key. The default policy absorbs nothing, so
+/// nothing folds, and reads every attribute with [`AttrRule::default`].
+/// Built with chained calls, so options can be added without breaking
+/// callers.
+pub struct FoldPolicy<A, K = ()> {
     absorbs: Option<AttrPredicate<A>>,
+    rule: Option<Box<RuleFn<K>>>,
 }
 
-impl<A> Default for FoldPolicy<A> {
+impl<A, K> Default for FoldPolicy<A, K> {
     fn default() -> Self {
-        Self { absorbs: None }
+        Self {
+            absorbs: None,
+            rule: None,
+        }
     }
 }
 
-impl<A> fmt::Debug for FoldPolicy<A> {
+impl<A, K> fmt::Debug for FoldPolicy<A, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FoldPolicy")
             .field("absorbs", &self.absorbs.is_some())
+            .field("rule", &self.rule.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl<A> FoldPolicy<A> {
-    /// The default policy: nothing absorbs.
+    /// The default policy: nothing absorbs, and every attribute is read
+    /// with [`AttrRule::default`]. Choose a key type with
+    /// [`rule`](Self::rule).
     pub fn new() -> Self {
         Self::default()
     }
+}
 
+impl<A, K> FoldPolicy<A, K> {
     /// Which ref attributes are absorb edges: a live ref `T → X` with such
     /// an attribute folds `X` into `T`. The attribute should be a plain ref
     /// ([`RefKind::Ref`](crate::RefKind::Ref)), not a component.
@@ -155,8 +189,156 @@ impl<A> FoldPolicy<A> {
         self
     }
 
+    /// How views read each attribute: its [`AttrRule`], by key. The key
+    /// type `K2` of `rule` becomes the policy's key type; the values are
+    /// keyed with [`FoldKey`], so `K2` must implement `FoldKey<V>` for the
+    /// folding's value type `V`. This replaces any earlier rule.
+    ///
+    /// # Example
+    ///
+    /// Tags from every member, but a file only from the head if it has one:
+    ///
+    /// ```
+    /// use stainless_facts::{AttrKey, AttrRule, FoldKey, FoldPolicy, Lineage, Projection};
+    ///
+    /// enum Value {
+    ///     Tag(String),
+    ///     File(String),
+    /// }
+    ///
+    /// #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    /// enum Kind {
+    ///     Tag,
+    ///     File,
+    /// }
+    ///
+    /// impl FoldKey<Value> for Kind {
+    ///     fn fold_key(value: &Value) -> Self {
+    ///         match value {
+    ///             Value::Tag(_) => Kind::Tag,
+    ///             Value::File(_) => Kind::File,
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// // `A` is your RefSchema::Attr; `()` stands in for it here.
+    /// let policy = FoldPolicy::<()>::new().rule(|key| match key {
+    ///     AttrKey::Known(Kind::Tag) => AttrRule::new(Projection::Union, Lineage::Merge),
+    ///     AttrKey::Known(Kind::File) => AttrRule::new(Projection::Latest, Lineage::KeepTarget),
+    ///     AttrKey::Unknown(_) => AttrRule::default(),
+    /// });
+    /// # let _: FoldPolicy<(), Kind> = policy;
+    /// ```
+    pub fn rule<K2>(
+        self,
+        rule: impl Fn(&AttrKey<K2>) -> AttrRule + Send + Sync + 'static,
+    ) -> FoldPolicy<A, K2> {
+        FoldPolicy {
+            absorbs: self.absorbs,
+            rule: Some(Box::new(rule)),
+        }
+    }
+
     fn is_absorb(&self, attr: A) -> bool {
         self.absorbs.as_ref().is_some_and(|absorbs| absorbs(attr))
+    }
+}
+
+/// The attribute key of a value, which folded views group values by and
+/// [`FoldPolicy::rule`] chooses an [`AttrRule`] for.
+///
+/// Implement it for your own attribute kind, typically a fieldless enum
+/// with one variant per attribute of your value type `V`. `()` implements
+/// it for every `V`, putting every known attribute under one key: the
+/// default.
+pub trait FoldKey<V> {
+    /// The key of `value`.
+    fn fold_key(value: &V) -> Self;
+}
+
+impl<V> FoldKey<V> for () {
+    fn fold_key(_: &V) -> Self {}
+}
+
+/// The key of an attribute in a folded view: [`FoldKey`] for a known
+/// value, the tag `t` for an [`Attr::Unknown`] one. Unknown attributes get
+/// the rule their key gets, typically [`AttrRule::default`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AttrKey<K> {
+    /// The key of a value this reader decodes.
+    Known(K),
+    /// The tag `t` of an attribute this reader cannot decode.
+    Unknown(String),
+}
+
+impl<K> AttrKey<K> {
+    /// The key of `value`.
+    fn of<V>(value: &Attr<V>) -> Self
+    where
+        K: FoldKey<V>,
+    {
+        match value {
+            Attr::Known(known) => AttrKey::Known(K::fold_key(known)),
+            Attr::Unknown(unknown) => AttrKey::Unknown(unknown.t.clone()),
+        }
+    }
+}
+
+/// Which folded value is current: the axis of [`LatestWins`],
+/// [`EarliestWins`] and [`Union`](crate::Union) (#13). It only decides
+/// [`FoldedAttr::current`].
+///
+/// [`LatestWins`]: crate::LatestWins
+/// [`EarliestWins`]: crate::EarliestWins
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Projection {
+    /// The value with the greatest `last` stamp, like
+    /// [`LatestWins`](crate::LatestWins).
+    #[default]
+    Latest,
+    /// The value with the least `first` stamp, like
+    /// [`EarliestWins`](crate::EarliestWins).
+    Earliest,
+    /// Every value, in order of their `first` stamps, like
+    /// [`Union`](crate::Union).
+    Union,
+}
+
+/// Which members of a class contribute to an attribute of its view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Lineage {
+    /// Every member contributes: as if every value had been asserted on
+    /// the head.
+    #[default]
+    Merge,
+    /// The head's own live entries for the attribute, if it has any;
+    /// otherwise every member, as under [`Merge`](Self::Merge).
+    KeepTarget,
+    /// Only the head's own: absorbed members never contribute.
+    Drop,
+}
+
+/// How a folded view reads one attribute: a [`Projection`] and a
+/// [`Lineage`]. The default is [`Projection::Latest`] and
+/// [`Lineage::Merge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub struct AttrRule {
+    /// Which value is [`current`](FoldedAttr::current).
+    pub projection: Projection,
+    /// Which members contribute.
+    pub lineage: Lineage,
+}
+
+impl AttrRule {
+    /// A rule with this projection and lineage.
+    pub fn new(projection: Projection, lineage: Lineage) -> Self {
+        Self {
+            projection,
+            lineage,
+        }
     }
 }
 
@@ -431,7 +613,8 @@ impl<E: Eq + Hash> PartialEq for Structure<E> {
 /// Feed it every fact in log order with [`observe`](Self::observe) or
 /// [`observe_open`](Self::observe_open). Read the structure with
 /// [`status`](Self::status), [`head`](Self::head),
-/// [`members`](Self::members) and [`claims`](Self::claims).
+/// [`members`](Self::members) and [`claims`](Self::claims), and a class
+/// as one entity with [`view`](Self::view).
 ///
 /// # Memory
 ///
@@ -441,16 +624,19 @@ impl<E: Eq + Hash> PartialEq for Structure<E> {
 /// # Bounds
 ///
 /// The methods need `E: Eq + Hash + Clone`, `V: RefSchema<E> + Eq + Clone`
-/// and `S: Clone`. Values are compared with `==` only.
-pub struct Folding<E, V: RefSchema<E>, S> {
-    policy: FoldPolicy<V::Attr>,
+/// and `S: Clone`; [`view`](Self::view) also needs
+/// `K: FoldKey<V> + Eq + Clone`. Values are compared with `==` only.
+///
+/// `K` is the policy's attribute key type; see [`FoldPolicy::rule`].
+pub struct Folding<E, V: RefSchema<E>, S, K = ()> {
+    policy: FoldPolicy<V::Attr, K>,
     state: FoldingCheckpoint<E, V, S>,
     /// Entity -> index into `state.entities`.
     index: HashMap<E, usize>,
     structure: Structure<E>,
 }
 
-impl<E, V: RefSchema<E>, S> fmt::Debug for Folding<E, V, S> {
+impl<E, V: RefSchema<E>, S, K> fmt::Debug for Folding<E, V, S, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Folding")
             .field("policy", &self.policy)
@@ -460,7 +646,7 @@ impl<E, V: RefSchema<E>, S> fmt::Debug for Folding<E, V, S> {
     }
 }
 
-impl<E, V, S> Serialize for Folding<E, V, S>
+impl<E, V, S, K> Serialize for Folding<E, V, S, K>
 where
     E: Serialize,
     V: RefSchema<E> + Serialize,
@@ -471,7 +657,7 @@ where
     }
 }
 
-impl<E, V, S> Folding<E, V, S>
+impl<E, V, S, K> Folding<E, V, S, K>
 where
     E: Eq + Hash + Clone,
     V: RefSchema<E> + Eq + Clone,
@@ -479,7 +665,7 @@ where
 {
     /// A folding that has observed nothing, reading absorb edges under
     /// `policy`.
-    pub fn new(policy: FoldPolicy<V::Attr>) -> Self {
+    pub fn new(policy: FoldPolicy<V::Attr, K>) -> Self {
         Self {
             policy,
             state: FoldingCheckpoint::default(),
@@ -491,7 +677,7 @@ where
     /// Resume from a checkpoint, as serialized from a `Folding`, under
     /// `policy`. Use the policy the checkpointed folding had: the heads,
     /// members and claims are derived again under it.
-    pub fn resume(checkpoint: FoldingCheckpoint<E, V, S>, policy: FoldPolicy<V::Attr>) -> Self {
+    pub fn resume(checkpoint: FoldingCheckpoint<E, V, S>, policy: FoldPolicy<V::Attr, K>) -> Self {
         let index = checkpoint
             .entities
             .iter()
@@ -655,13 +841,375 @@ where
     }
 }
 
+impl<E, V, S, K> Folding<E, V, S, K>
+where
+    E: Eq + Hash + Clone,
+    V: RefSchema<E> + Eq + Clone,
+    S: Clone,
+    K: FoldKey<V> + Eq + Clone,
+{
+    /// The folded view of `entity`: its class read as one entity.
+    ///
+    /// `Some` exactly when `entity` is [`EntityStatus::Live`]: a head with
+    /// members, or a live entity nothing is folded into, whose view is a
+    /// class of one (its own live values). `None` for an entity folded
+    /// into another head (view its [`head`](Self::head)), retired or
+    /// unknown.
+    ///
+    /// The view is computed on read from the members' live values, so it
+    /// costs a pass over them; keep it while you read several attributes.
+    pub fn view(&self, entity: &E) -> Option<FoldedEntity<'_, E, V, S, K>> {
+        if !matches!(self.status(entity), EntityStatus::Live) {
+            return None;
+        }
+        // A live entity has a ledger.
+        let head = &self.state.entities[self.index[entity]].0;
+        let mut entries = Vec::new();
+        for member in self.members(head) {
+            // A folded target with no facts has no ledger.
+            let Some(&id) = self.index.get(member) else {
+                continue;
+            };
+            let (origin, ledger) = &self.state.entities[id];
+            for live in ledger.live().iter() {
+                let value = ledger.value_of(live);
+                entries.push(Entry {
+                    key: AttrKey::of(value),
+                    origin: Origin {
+                        entity: origin,
+                        first: live.first,
+                        last: live.last,
+                        source: &live.source,
+                    },
+                    value,
+                });
+            }
+        }
+        // Stamps are unique: every fact takes the next tick.
+        entries.sort_by_key(|entry| entry.origin.first);
+        Some(FoldedEntity {
+            head,
+            entries,
+            rule: self.policy.rule.as_deref(),
+        })
+    }
+}
+
 /// The target of `value` if it is an absorb edge under `policy`.
-fn absorb_target<'v, E, V: RefSchema<E>>(
-    policy: &FoldPolicy<V::Attr>,
+fn absorb_target<'v, E, V: RefSchema<E>, K>(
+    policy: &FoldPolicy<V::Attr, K>,
     value: &'v V,
 ) -> Option<&'v E> {
     let (attr, target) = value.ref_target()?;
     policy.is_absorb(attr).then_some(target)
+}
+
+/// One live value of one member, keyed.
+struct Entry<'a, E, V, S, K> {
+    key: AttrKey<K>,
+    origin: Origin<'a, E, S>,
+    value: &'a Attr<V>,
+}
+
+/// A class read as one entity: the folded view of a head; see
+/// [`Folding::view`].
+///
+/// Read an attribute with [`attr`](Self::attr), or every non-empty one with
+/// [`attrs`](Self::attrs). It borrows the [`Folding`].
+pub struct FoldedEntity<'a, E, V, S, K = ()> {
+    head: &'a E,
+    /// Every live value of every member, by first stamp.
+    entries: Vec<Entry<'a, E, V, S, K>>,
+    rule: Option<&'a RuleFn<K>>,
+}
+
+impl<E: fmt::Debug, V, S, K> fmt::Debug for FoldedEntity<'_, E, V, S, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FoldedEntity")
+            .field("head", self.head)
+            .field("entries", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, E: Eq, V: Eq, S, K: Eq + Clone> FoldedEntity<'a, E, V, S, K> {
+    /// The head of the class.
+    pub fn head(&self) -> &'a E {
+        self.head
+    }
+
+    /// The attribute `key`, read under its [`AttrRule`]: the members its
+    /// [`Lineage`] lets contribute, their live values grouped by `==`.
+    /// Empty if no contributing member has a live value for it.
+    pub fn attr(&self, key: &AttrKey<K>) -> FoldedAttr<'a, E, V, S, K> {
+        let rule = self.rule.map_or_else(AttrRule::default, |rule| rule(key));
+        let of_key = || self.entries.iter().filter(move |entry| entry.key == *key);
+        let own = |entry: &&Entry<'a, E, V, S, K>| entry.origin.entity == self.head;
+        let has_own = || of_key().any(|entry| own(&entry));
+        let values = match rule.lineage {
+            Lineage::Merge => group(of_key()),
+            Lineage::KeepTarget if !has_own() => group(of_key()),
+            Lineage::KeepTarget | Lineage::Drop => group(of_key().filter(own)),
+        };
+        FoldedAttr {
+            key: key.clone(),
+            rule,
+            values,
+        }
+    }
+
+    /// Every attribute with at least one value, in order of their least
+    /// `first` stamps.
+    pub fn attrs(&self) -> Vec<FoldedAttr<'a, E, V, S, K>> {
+        let mut keys: Vec<&AttrKey<K>> = Vec::new();
+        for entry in &self.entries {
+            if !keys.contains(&&entry.key) {
+                keys.push(&entry.key);
+            }
+        }
+        let mut attrs: Vec<_> = keys
+            .into_iter()
+            .map(|key| self.attr(key))
+            .filter(|attr| !attr.values.is_empty())
+            .collect();
+        attrs.sort_by_key(|attr| attr.values[0].first);
+        attrs
+    }
+}
+
+/// Group `entries`, sorted by first stamp, by value: one [`FoldedLive`]
+/// per distinct value, in order of first stamps.
+fn group<'a, 'e, E, V, S, K>(
+    entries: impl Iterator<Item = &'e Entry<'a, E, V, S, K>>,
+) -> Vec<FoldedLive<'a, E, V, S>>
+where
+    'a: 'e,
+    V: Eq + 'a,
+    E: 'a,
+    S: 'a,
+    K: 'e,
+{
+    let mut values: Vec<FoldedLive<'a, E, V, S>> = Vec::new();
+    for entry in entries {
+        let origin = entry.origin;
+        match values.iter_mut().find(|live| live.value == entry.value) {
+            Some(live) => live.add(origin),
+            None => values.push(FoldedLive {
+                value: entry.value,
+                first: origin.first,
+                last: origin.last,
+                source: origin.source,
+                origins: vec![origin],
+            }),
+        }
+    }
+    values
+}
+
+/// One attribute of a [`FoldedEntity`]: its values, and its projections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldedAttr<'a, E, V, S, K = ()> {
+    key: AttrKey<K>,
+    rule: AttrRule,
+    /// By first stamp.
+    values: Vec<FoldedLive<'a, E, V, S>>,
+}
+
+impl<'a, E, V, S, K> FoldedAttr<'a, E, V, S, K> {
+    /// The attribute's key.
+    pub fn key(&self) -> &AttrKey<K> {
+        &self.key
+    }
+
+    /// The rule it was read under.
+    pub fn rule(&self) -> AttrRule {
+        self.rule
+    }
+
+    /// The value with the greatest [`last`](FoldedLive::last) stamp, as
+    /// [`LatestWins`](crate::LatestWins) would pick it had every
+    /// contributing value been asserted on one entity.
+    pub fn latest(&self) -> Option<&FoldedLive<'a, E, V, S>> {
+        self.values.iter().max_by_key(|live| live.last)
+    }
+
+    /// The value with the least [`first`](FoldedLive::first) stamp, like
+    /// [`EarliestWins`](crate::EarliestWins).
+    pub fn earliest(&self) -> Option<&FoldedLive<'a, E, V, S>> {
+        self.values.first()
+    }
+
+    /// Every value, in order of [`first`](FoldedLive::first) stamps, like
+    /// [`Union`](crate::Union).
+    pub fn union(&self) -> &[FoldedLive<'a, E, V, S>] {
+        &self.values
+    }
+
+    /// The current values under the rule's [`Projection`]: at most one for
+    /// [`Latest`](Projection::Latest) and
+    /// [`Earliest`](Projection::Earliest), every value for
+    /// [`Union`](Projection::Union).
+    pub fn current(&self) -> &[FoldedLive<'a, E, V, S>] {
+        let one = match self.rule.projection {
+            Projection::Union => return &self.values,
+            Projection::Latest => self.latest(),
+            Projection::Earliest => self.earliest(),
+        };
+        one.map_or(&[], std::slice::from_ref)
+    }
+
+    /// Whether no value contributes.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+}
+
+/// A value in a folded view, with the members it is live on.
+///
+/// Its stamps and source are those of one entity that had every origin's
+/// asserts: `first` is the least origin `first`, `last` the greatest origin
+/// `last`, and `source` the source of that `last`. Stamps compare across
+/// entities: their `seq` is the folding's clock.
+///
+/// To remove it from the view, retract it on every origin;
+/// [`retract_folded`] writes those facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FoldedLive<'a, E, V, S> {
+    /// The value.
+    pub value: &'a Attr<V>,
+    /// The least `first` stamp of its origins.
+    pub first: Stamp,
+    /// The greatest `last` stamp of its origins.
+    pub last: Stamp,
+    /// The source of the assert in `last`.
+    pub source: &'a S,
+    /// The contributing members it is live on, by their `first` stamps.
+    pub origins: Vec<Origin<'a, E, S>>,
+}
+
+impl<'a, E, V, S> FoldedLive<'a, E, V, S> {
+    fn add(&mut self, origin: Origin<'a, E, S>) {
+        self.first = self.first.min(origin.first);
+        if origin.last > self.last {
+            self.last = origin.last;
+            self.source = origin.source;
+        }
+        self.origins.push(origin);
+    }
+}
+
+/// One member a [`FoldedLive`] value is live on, with that member's own
+/// [`Live`](crate::Live) stamps and source.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Origin<'a, E, S> {
+    /// The member.
+    pub entity: &'a E,
+    /// The assert that made the value live on it.
+    pub first: Stamp,
+    /// Its most recent assert of the value since `first`.
+    pub last: Stamp,
+    /// The source of the assert in `last`.
+    pub source: &'a S,
+}
+
+impl<E, S> Clone for Origin<'_, E, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E, S> Copy for Origin<'_, E, S> {}
+
+/// The facts that remove `live` from its folded view: one Retract of its
+/// value per origin, stamped `at` and `by`, in origin order.
+///
+/// A Retract cancels the value only on the entity it is written to
+/// (ADR-001), so a value held by several members needs one each. Write
+/// them in one batch.
+///
+/// Under [`Lineage::KeepTarget`] the origins are the head alone while it
+/// has entries for the attribute: retracting its last one falls back to
+/// the lineage, which may hold the value too. Retracting an absorb edge
+/// changes the classes.
+///
+/// # Example
+///
+/// ```
+/// use chrono::DateTime;
+/// use stainless_facts::{retract_folded, Attr, AttrKey, Fact, FoldPolicy, Folding, Operation, RefKind, RefSchema};
+///
+/// #[derive(Debug, Clone, PartialEq, Eq)]
+/// enum Value {
+///     Tag(String),
+///     Absorbs(u32),
+/// }
+///
+/// #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// enum RefAttr {
+///     Absorbs,
+/// }
+///
+/// impl RefSchema<u32> for Value {
+///     type Attr = RefAttr;
+///     const REF_TAGS: &'static [&'static str] = &["Absorbs"];
+///     fn ref_target(&self) -> Option<(RefAttr, &u32)> {
+///         match self {
+///             Value::Absorbs(target) => Some((RefAttr::Absorbs, target)),
+///             _ => None,
+///         }
+///     }
+///     fn kind(_: RefAttr) -> RefKind {
+///         RefKind::Ref
+///     }
+/// }
+///
+/// let at = |s: i64| DateTime::from_timestamp(1_700_000_000 + s, 0).unwrap();
+/// let rock = || Value::Tag("rock".into());
+/// let mut folding = Folding::new(FoldPolicy::new().absorbs(|a| a == RefAttr::Absorbs));
+/// for fact in [
+///     Fact::new(1, rock(), at(1), "scanner", Operation::Assert),
+///     Fact::new(2, rock(), at(2), "user", Operation::Assert),
+///     Fact::new(2, Value::Absorbs(1), at(3), "user", Operation::Assert),
+/// ] {
+///     folding.observe(&fact);
+/// }
+///
+/// // One value, live on both members: two Retracts.
+/// let facts = {
+///     let view = folding.view(&2).unwrap();
+///     let attr = view.attr(&AttrKey::Known(()));
+///     let live = attr.union().iter().find(|l| l.value == &Attr::Known(rock())).unwrap();
+///     assert_eq!(live.origins.len(), 2);
+///     retract_folded(live, at(4), "user")
+/// };
+/// assert_eq!(facts.len(), 2);
+/// for fact in &facts {
+///     folding.observe_open(fact);
+/// }
+///
+/// let view = folding.view(&2).unwrap();
+/// let attr = view.attr(&AttrKey::Known(()));
+/// assert!(attr.union().iter().all(|l| l.value != &Attr::Known(rock())));
+/// ```
+pub fn retract_folded<E: Clone, V: Clone, S: Clone>(
+    live: &FoldedLive<'_, E, V, S>,
+    at: DateTime<Utc>,
+    by: S,
+) -> Vec<OpenFact<E, V, S>> {
+    live.origins
+        .iter()
+        .map(|origin| {
+            Fact::new(
+                origin.entity.clone(),
+                live.value.clone(),
+                at,
+                by.clone(),
+                Operation::Retract,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -678,6 +1226,9 @@ mod tests {
         Absorbs(Id),
         Link(Id),
         Name(u8),
+        Tag(u8),
+        File(u8),
+        Secret(u8),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -694,7 +1245,7 @@ mod tests {
             match self {
                 Val::Absorbs(id) => Some((RefAttr::Absorbs, id)),
                 Val::Link(id) => Some((RefAttr::Link, id)),
-                Val::Name(_) => None,
+                Val::Name(_) | Val::Tag(_) | Val::File(_) | Val::Secret(_) => None,
             }
         }
 
@@ -707,6 +1258,280 @@ mod tests {
 
     fn policy() -> FoldPolicy<RefAttr> {
         FoldPolicy::new().absorbs(|attr| attr == RefAttr::Absorbs)
+    }
+
+    /// The attribute of a [`Val`], for views.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    enum Kind {
+        Absorbs,
+        Link,
+        Name,
+        Tag,
+        File,
+        Secret,
+    }
+
+    impl FoldKey<Val> for Kind {
+        fn fold_key(value: &Val) -> Self {
+            match value {
+                Val::Absorbs(_) => Kind::Absorbs,
+                Val::Link(_) => Kind::Link,
+                Val::Name(_) => Kind::Name,
+                Val::Tag(_) => Kind::Tag,
+                Val::File(_) => Kind::File,
+                Val::Secret(_) => Kind::Secret,
+            }
+        }
+    }
+
+    /// Tags: Union + Merge; files: Latest + KeepTarget; secrets: Earliest +
+    /// Drop; the rest (names, links, edges, unknowns): the default.
+    fn rules(key: &AttrKey<Kind>) -> AttrRule {
+        match key {
+            AttrKey::Known(Kind::Tag) => AttrRule::new(Projection::Union, Lineage::Merge),
+            AttrKey::Known(Kind::File) => AttrRule::new(Projection::Latest, Lineage::KeepTarget),
+            AttrKey::Known(Kind::Secret) => AttrRule::new(Projection::Earliest, Lineage::Drop),
+            _ => AttrRule::default(),
+        }
+    }
+
+    type FV = Folding<Id, Val, u8, Kind>;
+
+    fn view_policy() -> FoldPolicy<RefAttr, Kind> {
+        policy().rule(rules)
+    }
+
+    fn put(folding: &mut FV, entity: Id, value: Val, at: i64, source: u8) {
+        folding.observe(&Fact::new(entity, value, t(at), source, Operation::Assert));
+    }
+
+    fn unput(folding: &mut FV, entity: Id, value: Val) {
+        folding.observe(&Fact::new(entity, value, t(9), 9, Operation::Retract));
+    }
+
+    fn known(kind: Kind) -> AttrKey<Kind> {
+        AttrKey::Known(kind)
+    }
+
+    /// `(value, origin entities)` of each value of `key` in `entity`'s view.
+    fn values_of(folding: &FV, entity: Id, key: Kind) -> Vec<(Val, Vec<Id>)> {
+        let view = folding.view(&entity).expect("a live head");
+        view.attr(&known(key))
+            .union()
+            .iter()
+            .map(|live| {
+                let Attr::Known(value) = live.value else {
+                    panic!("known key, known value");
+                };
+                let origins = live.origins.iter().map(|o| *o.entity).collect();
+                (value.clone(), origins)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_view_is_some_only_for_a_live_head_and_a_singleton_is_a_class_of_one() {
+        let mut folding = FV::new(view_policy());
+        put(&mut folding, A, Val::Tag(1), 1, 0);
+        put(&mut folding, B, Val::Tag(2), 1, 0);
+        put(&mut folding, C, Val::Tag(3), 1, 0);
+        unput(&mut folding, C, Val::Tag(3));
+        assert_eq!(
+            values_of(&folding, A, Kind::Tag),
+            vec![(Val::Tag(1), vec![A])]
+        );
+        assert_eq!(folding.view(&A).map(|v| *v.head()), Some(A));
+
+        put(&mut folding, A, Val::Absorbs(B), 2, 0);
+        assert!(folding.view(&B).is_none(), "folded");
+        assert!(folding.view(&C).is_none(), "retired");
+        assert!(folding.view(&D).is_none(), "unknown");
+        assert_eq!(
+            values_of(&folding, A, Kind::Tag),
+            vec![(Val::Tag(1), vec![A]), (Val::Tag(2), vec![B])]
+        );
+    }
+
+    #[test]
+    fn under_merge_one_value_on_several_origins_is_one_entry_listing_each() {
+        let mut folding = FV::new(view_policy());
+        put(&mut folding, B, Val::Tag(1), 1, 7);
+        put(&mut folding, A, Val::Tag(1), 2, 8);
+        put(&mut folding, B, Val::Tag(1), 3, 9);
+        put(&mut folding, A, Val::Absorbs(B), 4, 0);
+
+        let view = folding.view(&A).expect("live head");
+        let tags = view.attr(&known(Kind::Tag));
+        let [live] = tags.union() else {
+            panic!("one value: {tags:?}");
+        };
+        assert_eq!(live.value, &Attr::Known(Val::Tag(1)));
+        assert_eq!((live.first.at, live.last.at, *live.source), (t(1), t(3), 9));
+        let origins: Vec<_> = live
+            .origins
+            .iter()
+            .map(|o| (*o.entity, o.first.at, o.last.at, *o.source))
+            .collect();
+        // By first stamp: B's first assert came first.
+        assert_eq!(origins, vec![(B, t(1), t(3), 9), (A, t(2), t(2), 8)]);
+    }
+
+    #[test]
+    fn keep_target_prefers_the_heads_own_entries_and_falls_back_to_the_lineage() {
+        let mut folding = FV::new(view_policy());
+        put(&mut folding, B, Val::File(2), 1, 0);
+        put(&mut folding, C, Val::File(3), 2, 0);
+        put(&mut folding, A, Val::Absorbs(B), 3, 0);
+        put(&mut folding, A, Val::Absorbs(C), 4, 0);
+        // The head has no file: the whole lineage.
+        assert_eq!(
+            values_of(&folding, A, Kind::File),
+            vec![(Val::File(2), vec![B]), (Val::File(3), vec![C])]
+        );
+
+        put(&mut folding, A, Val::File(1), 5, 0);
+        assert_eq!(
+            values_of(&folding, A, Kind::File),
+            vec![(Val::File(1), vec![A])]
+        );
+
+        // Retracting the head's own falls back again.
+        unput(&mut folding, A, Val::File(1));
+        assert_eq!(values_of(&folding, A, Kind::File).len(), 2);
+    }
+
+    #[test]
+    fn drop_never_shows_absorbed_entries() {
+        let mut folding = FV::new(view_policy());
+        put(&mut folding, B, Val::Secret(2), 1, 0);
+        put(&mut folding, A, Val::Absorbs(B), 2, 0);
+        assert!(values_of(&folding, A, Kind::Secret).is_empty());
+        // An empty attribute is not listed.
+        let view = folding.view(&A).expect("live head");
+        assert!(view.attrs().iter().all(|a| a.key() != &known(Kind::Secret)));
+
+        put(&mut folding, A, Val::Secret(1), 3, 0);
+        assert_eq!(
+            values_of(&folding, A, Kind::Secret),
+            vec![(Val::Secret(1), vec![A])]
+        );
+    }
+
+    #[test]
+    fn projections_match_latest_wins_earliest_wins_and_union() {
+        let mut folding = FV::new(view_policy());
+        put(&mut folding, B, Val::Name(1), 1, 0);
+        put(&mut folding, A, Val::Name(2), 2, 0);
+        // A redundant re-assert on another origin makes 1 the latest.
+        put(&mut folding, A, Val::Name(1), 3, 0);
+        put(&mut folding, A, Val::Absorbs(B), 4, 0);
+        put(&mut folding, A, Val::Tag(5), 0, 0);
+        put(&mut folding, B, Val::Tag(6), 0, 0);
+
+        let view = folding.view(&A).expect("live head");
+        let names = view.attr(&known(Kind::Name));
+        let value = |live: Option<&FoldedLive<'_, Id, Val, u8>>| live.map(|l| l.value.clone());
+        assert_eq!(value(names.latest()), Some(Attr::Known(Val::Name(1))));
+        assert_eq!(value(names.earliest()), Some(Attr::Known(Val::Name(1))));
+        assert_eq!(
+            names.current(),
+            names.latest().map(std::slice::from_ref).unwrap_or(&[])
+        );
+        assert_eq!(names.rule(), AttrRule::default());
+
+        let tags = view.attr(&known(Kind::Tag));
+        assert_eq!(tags.current(), tags.union());
+        let order: Vec<_> = tags.union().iter().map(|l| l.value.clone()).collect();
+        // Equal timestamps: by log order.
+        assert_eq!(
+            order,
+            vec![Attr::Known(Val::Tag(5)), Attr::Known(Val::Tag(6))]
+        );
+
+        // Earliest, for secrets: by first stamp.
+        put(&mut folding, A, Val::Secret(2), 2, 0);
+        put(&mut folding, A, Val::Secret(1), 1, 0);
+        let view = folding.view(&A).expect("live head");
+        let secrets = view.attr(&known(Kind::Secret));
+        assert_eq!(
+            secrets
+                .current()
+                .iter()
+                .map(|l| l.value.clone())
+                .collect::<Vec<_>>(),
+            vec![Attr::Known(Val::Secret(1))]
+        );
+    }
+
+    #[test]
+    fn unknown_attributes_are_keyed_by_tag_with_the_default_rule() {
+        let mut folding = FV::new(view_policy());
+        let mood = |v| {
+            Attr::Unknown(UnknownAttribute {
+                t: "Mood".to_owned(),
+                v: json!(v),
+            })
+        };
+        folding.observe_open(&Fact::new(B, mood(1), t(1), 0, Operation::Assert));
+        folding.observe_open(&Fact::new(A, mood(2), t(2), 0, Operation::Assert));
+        put(&mut folding, A, Val::Absorbs(B), 3, 0);
+
+        let view = folding.view(&A).expect("live head");
+        let moods = view.attr(&AttrKey::Unknown("Mood".to_owned()));
+        assert_eq!(moods.union().len(), 2);
+        assert_eq!(moods.latest().map(|l| l.value), Some(&mood(2)));
+        let keys: Vec<_> = view.attrs().iter().map(|a| a.key().clone()).collect();
+        // By first stamp.
+        assert_eq!(
+            keys,
+            vec![AttrKey::Unknown("Mood".to_owned()), known(Kind::Absorbs)]
+        );
+    }
+
+    #[test]
+    fn the_default_key_puts_every_known_attribute_under_one_rule() {
+        let mut folding = F::new(policy());
+        assert_at(&mut folding, B, Val::Name(1), 1);
+        assert_at(&mut folding, A, Val::Tag(1), 2);
+        absorbs(&mut folding, A, B, 3);
+        let view = folding.view(&A).expect("live head");
+        let attrs = view.attrs();
+        let [all] = attrs.as_slice() else {
+            panic!("one key: {attrs:?}");
+        };
+        assert_eq!(all.key(), &AttrKey::Known(()));
+        assert_eq!(all.union().len(), 3);
+        // Latest by last stamp: the edge.
+        assert_eq!(
+            all.latest().map(|l| l.value),
+            Some(&Attr::Known(Val::Absorbs(B)))
+        );
+    }
+
+    #[test]
+    fn retract_folded_writes_one_retract_per_origin_and_removes_the_value() {
+        let mut folding = FV::new(view_policy());
+        put(&mut folding, B, Val::Tag(1), 1, 0);
+        put(&mut folding, A, Val::Tag(1), 2, 0);
+        put(&mut folding, A, Val::Tag(2), 2, 0);
+        put(&mut folding, A, Val::Absorbs(B), 3, 0);
+
+        let view = folding.view(&A).expect("live head");
+        let tags = view.attr(&known(Kind::Tag));
+        let facts = retract_folded(&tags.union()[0], t(5), 4);
+        let expected: Vec<OpenFact<Id, Val, u8>> = [B, A]
+            .into_iter()
+            .map(|e| Fact::new(e, Attr::Known(Val::Tag(1)), t(5), 4, Operation::Retract))
+            .collect();
+        assert_eq!(facts, expected);
+
+        for fact in &facts {
+            folding.observe_open(fact);
+        }
+        assert_eq!(
+            values_of(&folding, A, Kind::Tag),
+            vec![(Val::Tag(2), vec![A])]
+        );
     }
 
     fn t(n: i64) -> DateTime<Utc> {
@@ -1248,6 +2073,602 @@ mod tests {
             }
             live.sort();
             live
+        }
+
+        // ---- Views (P4, P5) ----
+
+        const MOOD: &str = "Mood";
+
+        fn view_value() -> impl Strategy<Value = Attr<Val>> {
+            prop_oneof![
+                3 => (0..ALL).prop_map(|x| Attr::Known(Val::Absorbs(x))),
+                3 => (0..3u8).prop_map(|n| Attr::Known(Val::Tag(n))),
+                2 => (0..2u8).prop_map(|n| Attr::Known(Val::Name(n))),
+                2 => (0..2u8).prop_map(|n| Attr::Known(Val::File(n))),
+                2 => (0..2u8).prop_map(|n| Attr::Known(Val::Secret(n))),
+                1 => (0..ALL).prop_map(|x| Attr::Known(Val::Link(x))),
+                1 => (0..2u8).prop_map(|n| Attr::Unknown(UnknownAttribute {
+                    t: MOOD.to_owned(),
+                    v: json!(n),
+                })),
+            ]
+        }
+
+        fn view_ops() -> impl Strategy<Value = Vec<Op>> {
+            prop::collection::vec(
+                (
+                    prop::bool::weighted(0.6),
+                    0..ENTITIES,
+                    view_value(),
+                    0..3i64,
+                    0..2u8,
+                )
+                    .prop_map(|(assert, entity, value, at, source)| Op {
+                        assert,
+                        entity,
+                        value,
+                        at,
+                        source,
+                    }),
+                0..32,
+            )
+        }
+
+        fn fold_view(ops: &[Op]) -> FV {
+            let mut folding = FV::new(view_policy());
+            for op in ops {
+                folding.observe_open(&fact(op));
+            }
+            folding
+        }
+
+        /// Every key the generator can produce.
+        fn keys() -> Vec<AttrKey<Kind>> {
+            let mut keys: Vec<AttrKey<Kind>> = [
+                Kind::Absorbs,
+                Kind::Link,
+                Kind::Name,
+                Kind::Tag,
+                Kind::File,
+                Kind::Secret,
+            ]
+            .into_iter()
+            .map(AttrKey::Known)
+            .collect();
+            keys.push(AttrKey::Unknown(MOOD.to_owned()));
+            keys
+        }
+
+        fn key_of(value: &Attr<Val>) -> AttrKey<Kind> {
+            match value {
+                Attr::Known(v) => AttrKey::Known(Kind::fold_key(v)),
+                Attr::Unknown(u) => AttrKey::Unknown(u.t.clone()),
+            }
+        }
+
+        /// An origin, owned: `(entity, first, last, source)`.
+        type OriginSnap = (Id, Stamp, Stamp, u8);
+
+        /// A folded live value, owned.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct LiveSnap {
+            value: Attr<Val>,
+            first: Stamp,
+            last: Stamp,
+            source: u8,
+            origins: Vec<OriginSnap>,
+        }
+
+        /// A folded attribute, owned: every value, and the projections.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct AttrSnap {
+            union: Vec<LiveSnap>,
+            latest: Option<LiveSnap>,
+            earliest: Option<LiveSnap>,
+            current: Vec<LiveSnap>,
+        }
+
+        impl AttrSnap {
+            /// From the values sorted by first, with the projections
+            /// computed naively.
+            fn from_union(union: Vec<LiveSnap>, projection: Projection) -> Self {
+                let latest = union.iter().max_by_key(|l| l.last).cloned();
+                let earliest = union.iter().min_by_key(|l| l.first).cloned();
+                let current = match projection {
+                    Projection::Latest => latest.iter().cloned().collect(),
+                    Projection::Earliest => earliest.iter().cloned().collect(),
+                    Projection::Union => union.clone(),
+                };
+                AttrSnap {
+                    union,
+                    latest,
+                    earliest,
+                    current,
+                }
+            }
+        }
+
+        /// A view, owned: the attribute of every key, empty ones included.
+        type ViewSnap = Option<Vec<(AttrKey<Kind>, AttrSnap)>>;
+
+        fn snap_live(live: &FoldedLive<'_, Id, Val, u8>, seq: &dyn Fn(u64) -> u64) -> LiveSnap {
+            let stamp = |s: Stamp| Stamp {
+                at: s.at,
+                seq: seq(s.seq),
+            };
+            LiveSnap {
+                value: live.value.clone(),
+                first: stamp(live.first),
+                last: stamp(live.last),
+                source: *live.source,
+                origins: live
+                    .origins
+                    .iter()
+                    .map(|o| (*o.entity, stamp(o.first), stamp(o.last), *o.source))
+                    .collect(),
+            }
+        }
+
+        fn snap_attr(
+            attr: &FoldedAttr<'_, Id, Val, u8, Kind>,
+            seq: &dyn Fn(u64) -> u64,
+        ) -> AttrSnap {
+            let snap = |l: &FoldedLive<'_, Id, Val, u8>| snap_live(l, seq);
+            AttrSnap {
+                union: attr.union().iter().map(snap).collect(),
+                latest: attr.latest().map(snap),
+                earliest: attr.earliest().map(snap),
+                current: attr.current().iter().map(snap).collect(),
+            }
+        }
+
+        /// The view of `entity`, with every stamp's `seq` mapped by `seq`.
+        fn snap_view_with(folding: &FV, entity: Id, seq: &dyn Fn(u64) -> u64) -> ViewSnap {
+            let view = folding.view(&entity)?;
+            Some(
+                keys()
+                    .into_iter()
+                    .map(|key| {
+                        let attr = view.attr(&key);
+                        (key, snap_attr(&attr, seq))
+                    })
+                    .collect(),
+            )
+        }
+
+        fn snap_view(folding: &FV, entity: Id) -> ViewSnap {
+            snap_view_with(folding, entity, &|s| s)
+        }
+
+        fn snap_all(folding: &FV) -> Vec<ViewSnap> {
+            (0..ALL).map(|e| snap_view(folding, e)).collect()
+        }
+
+        /// A live entry on one entity: `(entity, value, first, last, source)`.
+        type Entry = (Id, Attr<Val>, Stamp, Stamp, u8);
+
+        /// The live entries of every entity by ADR-001, from log positions.
+        /// Every fact takes the next tick, so the fact at log index `i` has
+        /// `seq == i`. `first` is the first assert after the last retract,
+        /// `last` and `source` the assert with the greatest stamp.
+        fn model_live(ops: &[Op]) -> Vec<Entry> {
+            let stamp = |i: usize| Stamp {
+                at: t(ops[i].at),
+                seq: i as u64,
+            };
+            let mut live = Vec::new();
+            for (i, op) in ops.iter().enumerate() {
+                let same = |o: &Op| o.entity == op.entity && o.value == op.value;
+                if ops[..i].iter().any(same) {
+                    continue;
+                }
+                let after_retract = ops
+                    .iter()
+                    .rposition(|o| same(o) && !o.assert)
+                    .map_or(0, |r| r + 1);
+                let asserts: Vec<usize> = (after_retract..ops.len())
+                    .filter(|&j| same(&ops[j]) && ops[j].assert)
+                    .collect();
+                let Some(&first) = asserts.first() else {
+                    continue;
+                };
+                let last = *asserts
+                    .iter()
+                    .max_by_key(|&&j| stamp(j))
+                    .expect("non-empty");
+                live.push((
+                    op.entity,
+                    op.value.clone(),
+                    stamp(first),
+                    stamp(last),
+                    ops[last].source,
+                ));
+            }
+            live
+        }
+
+        /// The reference model of every entity's view: the classes from the
+        /// structure model; per live head and key, the members' live
+        /// entries filtered by lineage (with the KeepTarget fallback),
+        /// grouped by value, `first` the least, `last` and `source` from
+        /// the greatest, then projected.
+        fn model_views(ops: &[Op]) -> Vec<ViewSnap> {
+            let shape = model(ops);
+            let live = model_live(ops);
+            (0..ALL)
+                .map(|head| {
+                    let (status, _, members) = &shape.entities[head as usize];
+                    if *status != Status::Live {
+                        return None;
+                    }
+                    let class: Vec<&Entry> = live
+                        .iter()
+                        .filter(|entry| members.contains(&entry.0))
+                        .collect();
+                    Some(
+                        keys()
+                            .into_iter()
+                            .map(|key| {
+                                let rule = rules(&key);
+                                let of_key: Vec<&Entry> = class
+                                    .iter()
+                                    .copied()
+                                    .filter(|e| key_of(&e.1) == key)
+                                    .collect();
+                                let own: Vec<&Entry> =
+                                    of_key.iter().copied().filter(|e| e.0 == head).collect();
+                                let allowed = match rule.lineage {
+                                    Lineage::Merge => of_key,
+                                    Lineage::Drop => own,
+                                    Lineage::KeepTarget if own.is_empty() => of_key,
+                                    Lineage::KeepTarget => own,
+                                };
+                                let union = model_group(&allowed);
+                                (key, AttrSnap::from_union(union, rule.projection))
+                            })
+                            .collect(),
+                    )
+                })
+                .collect()
+        }
+
+        fn model_group(entries: &[&Entry]) -> Vec<LiveSnap> {
+            let mut values: Vec<&Attr<Val>> = Vec::new();
+            for entry in entries {
+                if !values.contains(&&entry.1) {
+                    values.push(&entry.1);
+                }
+            }
+            let mut union: Vec<LiveSnap> = values
+                .into_iter()
+                .map(|value| {
+                    let mut origins: Vec<OriginSnap> = entries
+                        .iter()
+                        .filter(|e| &e.1 == value)
+                        .map(|e| (e.0, e.2, e.3, e.4))
+                        .collect();
+                    origins.sort_by_key(|o| o.1);
+                    live_from_origins(value.clone(), origins).expect("at least one origin")
+                })
+                .collect();
+            union.sort_by_key(|l| l.first);
+            union
+        }
+
+        /// A folded value from its origins: `first` the least, `last` and
+        /// `source` from the greatest. `None` without origins.
+        fn live_from_origins(value: Attr<Val>, origins: Vec<OriginSnap>) -> Option<LiveSnap> {
+            let first = origins.iter().map(|o| o.1).min()?;
+            let latest = origins.iter().max_by_key(|o| o.2)?;
+            Some(LiveSnap {
+                value,
+                first,
+                last: latest.2,
+                source: latest.3,
+                origins,
+            })
+        }
+
+        /// L11 and L7 for views: a view exactly for live heads, headed by
+        /// the entity, non-empty attributes listed once, origins distinct
+        /// and members of the class.
+        fn check_view_invariants(folding: &FV) -> Result<(), TestCaseError> {
+            for e in 0..ALL {
+                let live = folding.status(&e) == EntityStatus::Live;
+                let view = folding.view(&e);
+                prop_assert_eq!(view.is_some(), live, "view of {}", e);
+                let Some(view) = view else { continue };
+                prop_assert_eq!(*view.head(), e);
+                let attrs = view.attrs();
+                let listed: Vec<&AttrKey<Kind>> = attrs.iter().map(|a| a.key()).collect();
+                let expected: Vec<AttrKey<Kind>> = keys()
+                    .into_iter()
+                    .filter(|k| !view.attr(k).union().is_empty())
+                    .collect();
+                prop_assert_eq!(listed.len(), expected.len());
+                prop_assert!(expected.iter().all(|k| listed.contains(&k)));
+                for attr in &attrs {
+                    for live in attr.union() {
+                        let origins: Vec<Id> = live.origins.iter().map(|o| *o.entity).collect();
+                        let distinct: HashSet<Id> = origins.iter().copied().collect();
+                        prop_assert_eq!(distinct.len(), origins.len());
+                        prop_assert!(origins.iter().all(|o| folding.members(&e).contains(o)));
+                    }
+                }
+                // Listed by their least first stamp.
+                let firsts: Vec<Stamp> = attrs.iter().map(|a| a.union()[0].first).collect();
+                prop_assert!(firsts.windows(2).all(|w| w[0] < w[1]), "{:?}", firsts);
+            }
+            Ok(())
+        }
+
+        /// `(head, key, value, origin entities)`.
+        type Candidate = (Id, AttrKey<Kind>, Attr<Val>, Vec<Id>);
+
+        /// A value, its key and its origins, in some live head's view, that
+        /// L6 and P5 apply to: lineage Merge or Drop (under KeepTarget a
+        /// retract can bring in the fallback), and not an absorb edge (a
+        /// retract would change the classes).
+        fn candidates(folding: &FV) -> Vec<Candidate> {
+            let mut found = Vec::new();
+            for e in 0..ALL {
+                let Some(view) = folding.view(&e) else {
+                    continue;
+                };
+                for key in keys() {
+                    if key == AttrKey::Known(Kind::Absorbs)
+                        || rules(&key).lineage == Lineage::KeepTarget
+                    {
+                        continue;
+                    }
+                    for live in view.attr(&key).union() {
+                        let origins = live.origins.iter().map(|o| *o.entity).collect();
+                        found.push((e, key.clone(), live.value.clone(), origins));
+                    }
+                }
+            }
+            found
+        }
+
+        /// `before` with `value` of `key` in `head`'s view losing the
+        /// origins `gone`, and the projections recomputed.
+        fn without(
+            before: &ViewSnap,
+            key: &AttrKey<Kind>,
+            value: &Attr<Val>,
+            gone: &[Id],
+        ) -> ViewSnap {
+            let attrs = before.as_ref().expect("a live head");
+            Some(
+                attrs
+                    .iter()
+                    .map(|(k, attr)| {
+                        if k != key {
+                            return (k.clone(), attr.clone());
+                        }
+                        let mut union: Vec<LiveSnap> = attr
+                            .union
+                            .iter()
+                            .filter_map(|live| {
+                                if &live.value != value {
+                                    return Some(live.clone());
+                                }
+                                let origins = live
+                                    .origins
+                                    .iter()
+                                    .filter(|o| !gone.contains(&o.0))
+                                    .cloned()
+                                    .collect();
+                                live_from_origins(live.value.clone(), origins)
+                            })
+                            .collect();
+                        // Losing an origin can move the value's `first`.
+                        union.sort_by_key(|l| l.first);
+                        (k.clone(), AttrSnap::from_union(union, rules(k).projection))
+                    })
+                    .collect(),
+            )
+        }
+
+        /// `expected`, or no view if the head `retired`: a singleton whose
+        /// last value went. Then `expected` must have no values left.
+        fn unless_retired(retired: bool, expected: ViewSnap) -> Result<ViewSnap, TestCaseError> {
+            if !retired {
+                return Ok(expected);
+            }
+            let attrs = expected.expect("a live head before");
+            prop_assert!(
+                attrs.iter().all(|(_, a)| a.union.is_empty()),
+                "retired with values: {:?}",
+                attrs
+            );
+            Ok(None)
+        }
+
+        fn retract_op(entity: Id, value: Attr<Val>) -> Op {
+            Op {
+                assert: false,
+                entity,
+                value,
+                at: 0,
+                source: 1,
+            }
+        }
+
+        proptest! {
+            /// L1 (views): every entity's view, every key with its values,
+            /// origins and projections, agrees with the reference model;
+            /// and the view invariants hold.
+            #[test]
+            fn l1_views_agree_with_the_model(ops in view_ops()) {
+                let folding = fold_view(&ops);
+                prop_assert_eq!(snap_all(&folding), model_views(&ops));
+                check_view_invariants(&folding)?;
+            }
+
+            /// L4: folding then un-folding restores every view: asserting
+            /// an edge, more facts, then retracting the edge reads like the
+            /// facts alone (up to `seq`). Facts on the target made while it
+            /// was folded go back to it.
+            #[test]
+            fn l4_unfolding_restores_the_views(
+                ops in view_ops(),
+                more in view_ops(),
+                a in 0..ENTITIES,
+                b in 0..ALL,
+                at in 0..3i64,
+            ) {
+                let edge = Attr::Known(Val::Absorbs(b));
+                // The edge must not be live already.
+                let mut ops = ops;
+                if model_live(&ops).iter().any(|e| e.0 == a && e.1 == edge) {
+                    ops.push(retract_op(a, edge.clone()));
+                }
+                let more: Vec<Op> =
+                    more.into_iter().filter(|o| !(o.entity == a && o.value == edge)).collect();
+                let n = ops.len() as u64;
+
+                let mut base = ops.clone();
+                base.extend(more.iter().cloned());
+                let mut with = ops.clone();
+                with.push(Op { assert: true, entity: a, value: edge.clone(), at, source: 0 });
+                with.extend(more.iter().cloned());
+                with.push(retract_op(a, edge.clone()));
+
+                let (base, with) = (fold_view(&base), fold_view(&with));
+                for e in 0..ALL {
+                    let unshift = |s: u64| if s > n { s - 1 } else { s };
+                    prop_assert_eq!(
+                        snap_view_with(&with, e, &unshift),
+                        snap_view(&base, e),
+                        "entity {}", e
+                    );
+                }
+            }
+
+            /// L5: moving an edge's line (same timestamp, same order among
+            /// edge facts) leaves every view unchanged, up to `seq`.
+            #[test]
+            fn l5_moving_an_edge_line_leaves_the_views(
+                ops in view_ops(),
+                which in any::<prop::sample::Index>(),
+                to in any::<prop::sample::Index>(),
+            ) {
+                let is_edge = |o: &Op| matches!(o.value, Attr::Known(Val::Absorbs(_)));
+                let edges: Vec<usize> = (0..ops.len()).filter(|&i| is_edge(&ops[i])).collect();
+                if edges.is_empty() {
+                    return Ok(());
+                }
+                let k = which.index(edges.len());
+                let i = edges[k];
+                // Insertion points in the log without line `i`, between the
+                // neighbouring edge facts.
+                let lo = if k == 0 { 0 } else { edges[k - 1] + 1 };
+                let hi = if k + 1 == edges.len() { ops.len() - 1 } else { edges[k + 1] - 1 };
+                let j = lo + to.index(hi - lo + 1);
+
+                let mut moved: Vec<(usize, Op)> = ops.iter().cloned().enumerate().collect();
+                let line = moved.remove(i);
+                moved.insert(j, line);
+                let perm: Vec<u64> = moved.iter().map(|(old, _)| *old as u64).collect();
+                let moved: Vec<Op> = moved.into_iter().map(|(_, op)| op).collect();
+
+                let (original, moved) = (fold_view(&ops), fold_view(&moved));
+                for e in 0..ALL {
+                    let back = |s: u64| perm[s as usize];
+                    prop_assert_eq!(
+                        snap_view_with(&moved, e, &back),
+                        snap_view(&original, e),
+                        "entity {}", e
+                    );
+                }
+            }
+
+            /// L6: retracting a value on one origin removes only that
+            /// origin's contribution: the value stays iff another origin
+            /// holds it, and nothing else changes.
+            #[test]
+            fn l6_a_retract_removes_only_its_origins_contribution(
+                ops in view_ops(),
+                which in any::<prop::sample::Index>(),
+                origin in any::<prop::sample::Index>(),
+            ) {
+                let folding = fold_view(&ops);
+                let found = candidates(&folding);
+                if found.is_empty() {
+                    return Ok(());
+                }
+                let (head, key, value, origins) = &found[which.index(found.len())];
+                let o = origins[origin.index(origins.len())];
+                let before = snap_all(&folding);
+
+                let mut ops = ops.clone();
+                ops.push(retract_op(o, value.clone()));
+                let after = snap_all(&fold_view(&ops));
+                for e in 0..ALL {
+                    let expected = if e == *head {
+                        let expected = without(&before[e as usize], key, value, &[o]);
+                        unless_retired(after[e as usize].is_none(), expected)?
+                    } else {
+                        before[e as usize].clone()
+                    };
+                    prop_assert_eq!(&after[e as usize], &expected, "entity {}", e);
+                }
+            }
+
+            /// P5 (L6 via the helper): applying `retract_folded`'s output
+            /// removes the value from the view, and nothing else changes.
+            #[test]
+            fn p5_retract_folded_removes_the_value(
+                ops in view_ops(),
+                which in any::<prop::sample::Index>(),
+            ) {
+                let mut folding = fold_view(&ops);
+                let found = candidates(&folding);
+                if found.is_empty() {
+                    return Ok(());
+                }
+                let (head, key, value, origins) = found[which.index(found.len())].clone();
+                let before = snap_all(&folding);
+                let facts = {
+                    let view = folding.view(&head).expect("a live head");
+                    let attr = view.attr(&key);
+                    let live = attr.union().iter().find(|l| l.value == &value).expect("listed");
+                    retract_folded(live, t(7), 3)
+                };
+                prop_assert_eq!(facts.len(), origins.len());
+                for fact in &facts {
+                    prop_assert_eq!(fact.operation(), Operation::Retract);
+                    prop_assert_eq!(fact.value(), &value);
+                    folding.observe_open(fact);
+                }
+                let after = snap_all(&folding);
+                for e in 0..ALL {
+                    let expected = if e == head {
+                        let expected = without(&before[e as usize], &key, &value, &origins);
+                        unless_retired(after[e as usize].is_none(), expected)?
+                    } else {
+                        before[e as usize].clone()
+                    };
+                    prop_assert_eq!(&after[e as usize], &expected, "entity {}", e);
+                }
+            }
+
+            /// L10 (views): an entity not in `take_touched` kept its view,
+            /// after every single fact.
+            #[test]
+            fn l10_touched_over_approximates_view_changes(ops in view_ops()) {
+                let mut folding = FV::new(view_policy());
+                for op in &ops {
+                    let before = snap_all(&folding);
+                    folding.observe_open(&fact(op));
+                    let touched = folding.take_touched();
+                    let after = snap_all(&folding);
+                    for e in (0..ALL).filter(|e| !touched.contains(e)) {
+                        prop_assert_eq!(&before[e as usize], &after[e as usize], "untouched {} changed", e);
+                    }
+                }
+            }
         }
 
         proptest! {
