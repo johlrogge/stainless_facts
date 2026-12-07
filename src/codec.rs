@@ -5,6 +5,7 @@
 use crate::Fact;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 impl<E: Serialize, V: Serialize, S: Serialize> Fact<E, V, S> {
     /// Encode this fact as one line of the storage format, without a
@@ -130,6 +131,146 @@ pub fn peek_entity<E: DeserializeOwned>(line: &str) -> Result<E, serde_json::Err
 pub(crate) fn peek_entity_bytes<E: DeserializeOwned>(bytes: &[u8]) -> Result<E, serde_json::Error> {
     let Head(entity, ..) = serde_json::from_slice::<Head<E>>(bytes.trim_ascii())?;
     Ok(entity)
+}
+
+/// The entity and the attribute's tag of a line, with the other three
+/// elements skipped unparsed. Like [`Head`], it keeps the arity check.
+#[derive(Deserialize)]
+struct HeadTag<'a, E>(
+    E,
+    #[serde(borrow)] AttrTag<'a>,
+    IgnoredAny,
+    IgnoredAny,
+    IgnoredAny,
+);
+
+/// The `t` of an attribute object, wherever it is among the keys. Every
+/// other key's value is skipped unparsed. Borrowed from the input when the
+/// tag has no escapes.
+struct AttrTag<'a>(Cow<'a, str>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for AttrTag<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(AttrTagVisitor)
+    }
+}
+
+struct AttrTagVisitor;
+
+impl<'de> serde::de::Visitor<'de> for AttrTagVisitor {
+    type Value = AttrTag<'de>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an attribute object with a string `t`")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut tag = None;
+        while let Some(IsTag(is_tag)) = map.next_key()? {
+            if !is_tag {
+                map.next_value::<IgnoredAny>()?;
+            } else if tag.is_some() {
+                return Err(serde::de::Error::duplicate_field("t"));
+            } else {
+                tag = Some(map.next_value::<TagStr<'de>>()?.0);
+            }
+        }
+        tag.map(AttrTag)
+            .ok_or_else(|| serde::de::Error::missing_field("t"))
+    }
+}
+
+/// Whether an attribute object's key is `t`.
+struct IsTag(bool);
+
+impl<'de> Deserialize<'de> for IsTag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl serde::de::Visitor<'_> for KeyVisitor {
+            type Value = IsTag;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a key")
+            }
+            fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<IsTag, E> {
+                Ok(IsTag(key == "t"))
+            }
+        }
+        deserializer.deserialize_identifier(KeyVisitor)
+    }
+}
+
+/// A string value, borrowed from the input when it has no escapes.
+struct TagStr<'a>(Cow<'a, str>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for TagStr<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrVisitor;
+        impl<'de> serde::de::Visitor<'de> for StrVisitor {
+            type Value = TagStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string tag")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                tag: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(TagStr(Cow::Borrowed(tag)))
+            }
+            fn visit_str<E: serde::de::Error>(self, tag: &str) -> Result<Self::Value, E> {
+                Ok(TagStr(Cow::Owned(tag.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, tag: String) -> Result<Self::Value, E> {
+                Ok(TagStr(Cow::Owned(tag)))
+            }
+        }
+        deserializer.deserialize_str(StrVisitor)
+    }
+}
+
+/// Decode only the entity and the attribute's `t` tag of a line in the
+/// storage format.
+///
+/// The rest of the attribute (its `v` and any other keys), the timestamp,
+/// the source and the operation are skipped without being decoded, so this
+/// works without knowing the line's value type, for example to route lines
+/// by attribute. `t` may be anywhere among the attribute's keys, and
+/// escapes in it are decoded.
+///
+/// The line must still be a well-formed JSON array of exactly five
+/// elements, as for [`peek_entity`], and the attribute must be an object
+/// with exactly one `t`, which must be a string. Surrounding whitespace is
+/// ignored, as in [`Fact::from_line`].
+///
+/// ```
+/// use stainless_facts::peek_entity_and_tag;
+///
+/// let line = r#"["track-1",{"t":"Rating","v":5},"2024-01-01T00:00:00Z","v2","Assert"]"#;
+/// let (entity, tag): (String, String) = peek_entity_and_tag(line)?;
+/// assert_eq!(entity, "track-1");
+/// assert_eq!(tag, "Rating");
+///
+/// // A unit attribute has no `v`; a line without a string `t` is an error.
+/// let unit = r#"["track-1",{"t":"Favourite"},"2024-01-01T00:00:00Z","v2","Assert"]"#;
+/// assert_eq!(peek_entity_and_tag::<String>(unit)?.1, "Favourite");
+/// let untagged = r#"["track-1","Song","2024-01-01T00:00:00Z","v2","Assert"]"#;
+/// assert!(peek_entity_and_tag::<String>(untagged).is_err());
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+pub fn peek_entity_and_tag<E: DeserializeOwned>(
+    line: &str,
+) -> Result<(E, String), serde_json::Error> {
+    peek_entity_and_tag_bytes(line.as_bytes()).map(|(entity, tag)| (entity, tag.into_owned()))
+}
+
+/// [`peek_entity_and_tag`] on a line given as raw bytes, ignoring
+/// surrounding ASCII whitespace. The tag borrows from `bytes` unless it
+/// contains escapes.
+#[cfg_attr(not(feature = "index"), allow(dead_code))]
+pub(crate) fn peek_entity_and_tag_bytes<E: DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<(E, Cow<'_, str>), serde_json::Error> {
+    let HeadTag(entity, AttrTag(tag), ..) = serde_json::from_slice(bytes.trim_ascii())?;
+    Ok((entity, tag))
 }
 
 #[cfg(test)]
@@ -272,6 +413,104 @@ mod tests {
         assert!(peek_entity_bytes::<String>(b"\xff\xfe\n").is_err());
         assert!(peek_entity_bytes::<String>(b"[\"t1\"]\n").is_err());
         assert!(peek_entity_bytes::<String>(b"\n").is_err());
+    }
+
+    #[test]
+    fn peek_entity_and_tag_reads_the_entity_and_the_tag_only() {
+        // `Value` has no `Rating` variant, so a full decode would fail.
+        let line =
+            r#"["t1",{"t":"Rating","v":{"stars":[5]}},"2024-01-15T10:00:00Z","bob","Assert"]"#;
+        assert!(TestFact::from_line(line).is_err());
+        let (entity, tag): (String, String) = peek_entity_and_tag(line).unwrap();
+        assert_eq!((entity.as_str(), tag.as_str()), ("t1", "Rating"));
+
+        // What `to_line` writes.
+        let line = fact("t2", Value::Plays(3), Operation::Retract)
+            .to_line()
+            .unwrap();
+        assert_eq!(
+            peek_entity_and_tag::<String>(&line).unwrap(),
+            ("t2".to_owned(), "Plays".to_owned())
+        );
+    }
+
+    #[test]
+    fn peek_entity_and_tag_accepts_t_in_any_key_position() {
+        for attr in [
+            r#"{"t":"Part","v":7}"#,
+            r#"{"v":7,"t":"Part"}"#,
+            r#"{"v":{"t":"Inner"},"x":[1,{"t":"No"}],"t":"Part"}"#,
+            r#"{"t":"Part"}"#,
+        ] {
+            let line = format!(r#"[1,{attr},"2024-01-15T10:00:00Z","bob","Assert"]"#);
+            assert_eq!(
+                peek_entity_and_tag::<u64>(&line).unwrap(),
+                (1, "Part".to_owned()),
+                "{attr}"
+            );
+        }
+    }
+
+    #[test]
+    fn peek_entity_and_tag_unescapes_the_tag_and_trims_whitespace() {
+        let line = "  [\"e\",{\"v\":1,\"\\u0074\":\"Pa\\\"rt\\u00e9\"},\"2024-01-15T10:00:00Z\",\"bob\",\"Assert\"]\r\n";
+        let (entity, tag): (String, String) = peek_entity_and_tag(line).unwrap();
+        assert_eq!(entity, "e");
+        assert_eq!(tag, "Pa\"rt\u{e9}");
+
+        let bytes = line.as_bytes();
+        let (_, tag) = peek_entity_and_tag_bytes::<String>(bytes).unwrap();
+        assert_eq!(tag, "Pa\"rt\u{e9}");
+        // An unescaped tag borrows from the line.
+        let plain = br#"["e",{"t":"Part","v":1},"2024-01-15T10:00:00Z","bob","Assert"]"#;
+        let (_, tag) = peek_entity_and_tag_bytes::<String>(plain).unwrap();
+        assert!(matches!(tag, Cow::Borrowed("Part")), "{tag:?}");
+    }
+
+    #[test]
+    fn peek_entity_and_tag_rejects_wrong_arity() {
+        for bad in [
+            r#"["t1"]"#,
+            r#"["t1",{"t":"X"}]"#,
+            r#"["t1",{"t":"X"},"2024-01-15T10:00:00Z","bob"]"#,
+            r#"["t1",{"t":"X"},"2024-01-15T10:00:00Z","bob","Assert","extra"]"#,
+            "[]",
+        ] {
+            assert!(
+                peek_entity_and_tag::<String>(bad).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn peek_entity_and_tag_rejects_a_missing_or_non_string_tag() {
+        for attr in [
+            r#"{"v":1}"#,
+            "{}",
+            r#"{"t":1,"v":1}"#,
+            r#"{"t":null}"#,
+            r#"{"t":["Part"]}"#,
+            r#"{"t":"Part","t":"Part"}"#,
+            r#""Part""#,
+            r#"["Part",1]"#,
+            "null",
+        ] {
+            let line = format!(r#"["e",{attr},"2024-01-15T10:00:00Z","bob","Assert"]"#);
+            assert!(
+                peek_entity_and_tag::<String>(&line).is_err(),
+                "accepted {attr}"
+            );
+        }
+    }
+
+    #[test]
+    fn peek_entity_and_tag_rejects_invalid_json_and_wrong_entity_type() {
+        assert!(peek_entity_and_tag::<String>("not json").is_err());
+        assert!(peek_entity_and_tag::<String>("").is_err());
+        let line = r#"[42,{"t":"X"},"2024-01-15T10:00:00Z","bob","Assert"]"#;
+        assert!(peek_entity_and_tag::<String>(line).is_err());
+        assert!(peek_entity_and_tag_bytes::<String>(b"\xff\xfe\n").is_err());
     }
 
     #[test]

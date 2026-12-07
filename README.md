@@ -24,6 +24,7 @@ Facts are aggregated into useful data structures using the `FactAggregator` trai
 - **Zero-Copy Capable**: Builder pattern for efficient aggregation with `Buildable` trait
 - **I/O Support** (optional, `io` feature): Thread-safe fact storage with `FactStore`
 - **Entity Index** (optional, `index` feature): Read one entity's facts without scanning the stream
+- **Reverse Index** (optional, `index` feature): Find who refers to an entity, live or historically; see [Reverse index](#reverse-index-index-feature)
 - **Pruning**: Compact a stream to what is still live, by a rule you choose (planner in core, file rewrite with `io`); see [Pruning](#pruning)
 - **Entity Folding**: Read several entities as one (a re-hashed file, a duplicate identity) through a plain ref fact, as a view; nothing is rewritten and retracting the edge un-folds; see [Entity folding](#entity-folding)
 - **Incremental Sync**: Efficiently iterate from any timestamp for distributed systems
@@ -39,33 +40,33 @@ By default (`default = []`), stainless-facts provides only the core fact types a
 Enable additional features as needed:
 
 - **`io`**: Enables `FactStore`, `FactStreamReader`/`FactStreamWriter` (and their error types) and synchronous file I/O (adds `fs2`, `parking_lot` and `thiserror` dependencies)
-- **`index`**: Enables `EntityIndex` and `read_subtree`, a rebuildable per-entity position index (implies `io`, not `tokio`)
+- **`index`**: Enables `EntityIndex`, `read_subtree` and `ReverseIndex`, rebuildable position indexes by entity and by ref target (implies `io`, not `tokio`)
 - **`tokio`**: Enables async I/O with tokio (implies `io`)
 
 ```toml
 # Cargo.toml
 
 # Core only (no file I/O)
-stainless-facts = "0.4"
+stainless-facts = "0.5"
 
 # With synchronous I/O
-stainless-facts = { version = "0.4", features = ["io"] }
+stainless-facts = { version = "0.5", features = ["io"] }
 
 # With the entity index
-stainless-facts = { version = "0.4", features = ["index"] }
+stainless-facts = { version = "0.5", features = ["index"] }
 
 # With async I/O
-stainless-facts = { version = "0.4", features = ["tokio"] }
+stainless-facts = { version = "0.5", features = ["tokio"] }
 ```
 
 ## Installation
 
 ```toml
 [dependencies]
-stainless-facts = "0.4"
+stainless-facts = "0.5"
 
 # To use FactStore or the stream reader/writer:
-# stainless-facts = { version = "0.4", features = ["io"] }
+# stainless-facts = { version = "0.5", features = ["io"] }
 ```
 
 ## Serialization Contract
@@ -215,7 +216,7 @@ fn main() {
 
 ## Using FactStore
 
-`FactStore` requires the `io` feature (`stainless-facts = { version = "0.4", features = ["io"] }`), as do the examples in this section and the sync and thread-safety sections below; only the line codec works without it. It provides persistent, thread-safe fact storage with incremental synchronization:
+`FactStore` requires the `io` feature (`stainless-facts = { version = "0.5", features = ["io"] }`), as do the examples in this section and the sync and thread-safety sections below; only the line codec works without it. It provides persistent, thread-safe fact storage with incremental synchronization:
 
 ```rust
 use stainless_facts::{Fact, FactStore, Operation};
@@ -298,7 +299,7 @@ let fact: Fact<String, MyValue, String> = Fact::from_line(&line)?;
 let entity: String = stainless_facts::peek_entity(&line)?; // decodes only the entity
 ```
 
-`peek_entity` works without knowing the line's value type, for example to route lines by entity.
+`peek_entity` works without knowing the line's value type, for example to route lines by entity. `peek_entity_and_tag` also returns the attribute's `t` tag, to route by attribute.
 
 ### Thread Safety
 
@@ -613,9 +614,21 @@ for parent in touched_parents(&touched, &mut refs) {
 }
 ```
 
-The full runnable version is the `stainless_facts::refs` module doc. Reading a parent's children cold, without scanning the stream, is `read_subtree` in the entity index (below); general reverse references ("what points at X") come with #22. See [ADR-002](docs/adr/002-sub-entities-component-refs.md) for the decision and the rejected child-side alternative.
+The full runnable version is the `stainless_facts::refs` module doc. Reading a parent's children cold, without scanning the stream, is `read_subtree` in the entity index (below); general reverse references ("what points at X") are the `ReverseIndex` ([Reverse index](#reverse-index-index-feature)). See [ADR-002](docs/adr/002-sub-entities-component-refs.md) for the decision and the rejected child-side alternative.
 
 ## Entity index (`index` feature)
+
+The log is the primary index: everything, in time order. The `index` feature adds derived indexes (after Datomic's), each a sidecar file next to the stream, always rebuildable, and safe to delete:
+
+| Index | Answers | Type | Sidecar |
+|-------|---------|------|---------|
+| Log (the stream) | everything, in time order | `FactStreamReader` | - |
+| EAVT | the lines of one entity | `EntityIndex` | `<stream>.entities` |
+| VAET | who refers to X ([Reverse index](#reverse-index-index-feature)) | `ReverseIndex` | `<stream>.vaet` |
+| AVET | lookup by attribute and value (planned, #23) | - | - |
+| AEVT | all entities with an attribute (planned, #24) | - | - |
+
+See [ADR-006](docs/adr/006-index-family.md) for the family.
 
 A stream is read front to back, so showing one entity (one track out of a 7 MB stream) would mean scanning all of it. `EntityIndex` maps each entity to the positions of its lines, so `read` seeks straight to them. It is derived from the stream, always rebuildable, and deleting it is safe. It is V-blind: lines are classified by their entity alone, so lines with attributes this reader does not know are still indexed.
 
@@ -660,6 +673,59 @@ Before each use the index checks that the stream still extends what it indexed: 
 `update` works in memory and only scans what was appended, so a long-running process (a node) can keep the `EntityIndex` in memory and call `update(store.path())` per request. A short-lived CLI benefits from the sidecar: `open_or_build` loads it, scans only the new tail, and saves it atomically. `FactStore` does not maintain the index on append.
 
 The index does blocking file I/O. From async code, call it inside `tokio::task::spawn_blocking`.
+
+## Reverse index (`index` feature)
+
+`EntityIndex` answers "what is on X". `ReverseIndex` answers the other question, "who refers to X", without scanning the stream: for every ref target it lists the referring entities and their ref values, with whether each is still live and the positions of its lines. Plain refs and component refs are both indexed. It is built, updated, checked and saved like the entity index, in `<stream>.vaet`.
+
+```rust
+use stainless_facts::index::ReverseIndex;
+
+// Load `data.facts.vaet` and update it, or build it; saves it if anything changed.
+let (index, opened) = ReverseIndex::<Entity, Value>::open_or_build(store.path())?;
+
+// Which setlist items and playlists refer to this track now?
+for referrer in index.refs_to(&track) {
+    // referrer.source: &Entity   referrer.attr: RefAttr   referrer.kind: RefKind
+    // referrer.value: &Value     referrer.live: bool      referrer.positions: &[StreamPosition]
+}
+
+// Everyone who ever did, including retracted refs.
+let ever = index.ref_history(&track).count();
+
+// Competing `Replaces` claims on a track.
+let claims = index.refs_to(&track).filter(|r| r.attr == RefAttr::Replaces).count();
+
+// Who owns this entity through component refs: Owner::{One, Orphan, Conflicted}.
+let owner = index.owner(&entry);
+
+// The lines themselves: every line of every referrer, live or not, in log order.
+let lines = index.read_referrers::<String, _>(store.path(), &track)?;
+for fact in lines {
+    let fact = fact?;                          // inner Result: one per line
+    // fold them, or filter by `refs_to`, to get the current state
+}
+```
+
+`ReverseIndex::<E, V>` needs `V: RefSchema<E>` and `Eq` (not `Hash`). `refs_to` lists the live referrers (the last line with that source and value is an Assert, as in ADR-001) and `ref_history` all of them, both in first-appearance order. A `Referrer` is identified by `(source, value)`, so one source can refer to a target through several attributes, each a referrer of its own. `Referrer` is `#[non_exhaustive]`: read its fields, and use `..` to destructure. `owner` gives the same answer as `RefIndex::owner` after a fold of the stream. `targets()` lists the indexed targets, which stay listed when no referrer is live. `sidecar_path` gives `<stream>.vaet`, and `load`, `save`, `update`, `end`, `indexed` and `skipped` work as for `EntityIndex`.
+
+`read_referrers` reads only the referrers' positions, and checks that each line still has its referrer's source and value (else `IndexError::Stale(Staleness::Moved)`). Lines appended after the index's `end` are not included; `update` first to include them.
+
+### What it sees and when it rebuilds
+
+Unlike `EntityIndex`, the reverse index is not V-blind: it reads the entity and the attribute's tag of each line (`peek_entity_and_tag`) and skips lines whose tag is not in `RefSchema::REF_TAGS`. A ref-tagged line is decoded; one that does not decode is listed by `skipped()`. So refs inside unknown attributes (`Attr::Unknown`) are invisible until you upgrade to a reader that knows them; the index then rebuilds.
+
+The sidecar records the entity type, the value type, the sorted ref tags and `RefSchema::SCHEMA_VERSION`. A sidecar for others is not loaded (`IndexError::HeaderMismatch`, or `EntityTypeMismatch` for the entity type) and `open_or_build` rebuilds. Bump `SCHEMA_VERSION` (default `0`) when what a ref attribute's payload means changes while its tag and the value type's name stay the same, for example a ref that moves to another field. A payload that old lines no longer decode with needs no bump: the first `update` after a `load` re-checks the skipped lines, and if one now decodes the index is rebuilt with `Staleness::SchemaChanged`. Truncated, Replaced and Moved are as for `EntityIndex`, with the same cheap-not-exhaustive check.
+
+Pruning needs nothing special: a prune rewrites the stream, the check sees it, and the next `update` or `open_or_build` rebuilds.
+
+### Routing lines by attribute
+
+`peek_entity_and_tag` is public, for a router that wants the entity and the attribute's tag without knowing the value type:
+
+```rust
+let (entity, tag): (String, String) = stainless_facts::peek_entity_and_tag(&line)?;
+```
 
 ## Pruning
 

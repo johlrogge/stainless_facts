@@ -12,7 +12,7 @@
 
 // Line codec (storage format) - core, no feature needed
 mod codec;
-pub use codec::peek_entity;
+pub use codec::{peek_entity, peek_entity_and_tag};
 
 // Stream positions - core, no feature needed
 mod position;
@@ -75,7 +75,8 @@ pub mod index;
 #[cfg(feature = "index")]
 #[cfg_attr(docsrs, doc(cfg(feature = "index")))]
 pub use index::{
-    read_subtree, EntityIndex, IndexError, Opened, Saved, Staleness, Subtree, Unusable, Update,
+    read_subtree, EntityIndex, IndexError, Opened, Referrer, ReverseIndex, Saved, Staleness,
+    Subtree, Unusable, Update,
 };
 
 // Async I/O - only with tokio feature. `AsyncFactStore` reports errors as

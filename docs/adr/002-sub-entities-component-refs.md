@@ -126,7 +126,7 @@ So: opaque ids, a ref attribute on the parent, schema-declared ref-ness, and rev
 - #17: V-blind entity index, giving cold read-by-parent.
 - #20: prune, with the component cascade in Decision 6.
 - #14: merge, with the opt-in child mapping.
-- #22: VAET sidecar (its own file, e.g. `<stream>.vaet`, `index` feature; amended 2026-12-06) plus `peek_entity_and_tag`.
+- #22: VAET sidecar (its own file, e.g. `<stream>.vaet`, `index` feature; amended 2026-12-06) plus `peek_entity_and_tag`. See ADR-006.
 - `retract_entity`: on demand, after #13 and VAET or a full `RefIndex`.
 
 ## References
