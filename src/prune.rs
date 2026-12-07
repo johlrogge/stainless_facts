@@ -465,6 +465,12 @@ impl<E, K> Plan<E, K> {
     pub fn into_report(self) -> PruneReport<E> {
         self.report
     }
+
+    /// The kept positions and the report.
+    #[cfg_attr(not(feature = "io"), allow(dead_code))]
+    pub(crate) fn into_parts(self) -> (Vec<K>, PruneReport<E>) {
+        (self.kept, self.report)
+    }
 }
 
 impl<E: Eq + Hash, K: Ord> Plan<E, K> {
@@ -608,7 +614,7 @@ mod sealed {
     }
 }
 
-use sealed::RefState;
+pub(crate) use sealed::RefState;
 
 impl<E, V> RefState<E, V> for NoRefs {
     fn observe(&mut self, _: &E, _: &V, _: Operation) {}
@@ -757,6 +763,12 @@ impl<E, V, S, K, R> fmt::Debug for Pruner<E, V, S, K, R> {
 }
 
 impl<E, V, S, K, R> Pruner<E, V, S, K, R> {
+    /// The number of lines observed so far.
+    #[cfg_attr(not(feature = "io"), allow(dead_code))]
+    pub(crate) fn observed(&self) -> usize {
+        self.observed
+    }
+
     fn with(refs: R) -> Self {
         Self {
             index: HashMap::new(),

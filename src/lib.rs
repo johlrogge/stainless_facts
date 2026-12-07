@@ -49,7 +49,8 @@ pub mod store;
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
 pub use io::{
-    read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter, ReadError, WriteError,
+    read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter, FilePruneReport, LineError,
+    Outcome, PruneError, PruneFile, ReadError, Unreadable, UnreadableLine, WriteError,
 };
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]

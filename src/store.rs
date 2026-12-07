@@ -1,11 +1,16 @@
 use crate::{
-    io::{FactStreamReader, FactStreamWriter, ReadError, WriteError},
-    Fact, StreamPosition,
+    io::{
+        FactStreamReader, FactStreamWriter, FilePruneReport, PruneError, PruneFile, ReadError,
+        WriteError,
+    },
+    prune::RefState,
+    Fact, PruneRule, Pruner, StreamPosition,
 };
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
+    hash::Hash,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -348,6 +353,43 @@ where
             }
         }
         Ok(latest)
+    }
+}
+
+impl<E, V, S> FactStore<E, V, S>
+where
+    E: Serialize + DeserializeOwned + Clone + Eq + Hash,
+    V: Serialize + DeserializeOwned + Clone + Eq,
+    S: Serialize + DeserializeOwned + Clone,
+{
+    /// Prune the store's stream with `pruner` and `rule`: a
+    /// [`PruneFile::run`] with the store's path and lock timeout, and the
+    /// defaults otherwise (unreadable lines fail it). Build a [`PruneFile`]
+    /// on [`path`](Self::path) for the other options.
+    ///
+    /// Appends through this store wait for the prune (it holds the store's
+    /// append mutex), and writers elsewhere wait for the stream's lock. The
+    /// cached latest timestamp is kept: a prune only removes facts, so it
+    /// stays at or after the latest one in the file, and appends stay
+    /// ordered.
+    ///
+    /// # Errors
+    ///
+    /// See [`PruneError`]; a store whose file does not exist yet fails with
+    /// [`PruneError::Io`] (not found).
+    pub fn prune<R, P>(
+        &self,
+        pruner: Pruner<E, V, S, StreamPosition, R>,
+        rule: P,
+    ) -> Result<FilePruneReport<E>, PruneError>
+    where
+        R: RefState<E, V>,
+        P: PruneRule<E, V, S>,
+    {
+        let _appends = self.latest_timestamp.lock();
+        PruneFile::new(&self.path, pruner)
+            .lock_timeout(self.lock_timeout)
+            .run(rule)
     }
 }
 
