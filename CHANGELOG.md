@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
 ### Added
 - Fold strategies implementing the ADR-001 retraction rule: the `live` module with `LiveSet<V, S>`, `Live`, `Stamp`, `Asserted` and `Retracted`, and the views `LatestWins`, `EarliestWins` and `Union`. A retract matches on value only and an absent retract is a no-op; a redundant re-assert adds no copy but refreshes recency and source if it is more recent; `update(op, &value, at, &source)` routes an unpacked fact to a set or view; ties on equal timestamps go by the set's own assert counter (log order). Needs only `V: Eq`, adds no dependency or feature, and the sets are `Serialize`/`Deserialize` for checkpoints (#13, README "Fold strategies")
 - Pruning: a liveness-preserving rewrite of a stream (#20, ADR-004, README "Pruning"). The core planner `Pruner` (`observe`, `observe_open`, `observe_raw`, `plan`) with `prune` and `prune_with_refs` for slices, and the rule: `PruneRule`, the `rule` and `by_view` helpers, `Verdict`, `Retention` (`AllLines` for history-dependent aggregates), `EntityView`, `LiveValue` and `Context`. Per live value a kept entity keeps its first and latest assert, so the ADR-001 view is unchanged (only `Stamp::seq` is renumbered); entities with no live value vanish. Rules are asked in plan order, which a prune preserves
