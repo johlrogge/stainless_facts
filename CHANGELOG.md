@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ReverseIndex<E, V>` and `Referrer` (`index` feature): the reverse index (Datomic's VAET, for refs only) answering "who refers to X" without scanning the stream, in the `<stream>.vaet` sidecar (#22, ADR-006, README "Reverse index"). `build`, `load`, `save`, `update`, `open_or_build`, `sidecar_path`, `targets`, `refs_to` (live referrers), `ref_history` (every referrer seen), `owner`, `read_referrers` (every line of every referrer, live or not, in log order), `end`, `indexed` and `skipped`. Plain and component refs are both indexed
+- `peek_entity_and_tag`: decodes only a line's entity and the attribute's `t` tag, for routing by attribute
+- `RefSchema::SCHEMA_VERSION` (default `0`): bump it when a ref attribute's payload changes meaning without its tag or the value type's name changing; the reverse index is rebuilt when it changes
+- `Staleness::SchemaChanged`: a line the reverse index had skipped now decodes with the value type, so the index is rebuilt
+- `IndexError::HeaderMismatch`: a sidecar was written for another value type, other ref tags or another schema version
+
+### Changed
+- The `IndexError::NotAnIndex` message is now "Not an index of this kind" (it also covers a sidecar of another index's format)
+
+### Internal
+- The sidecar machinery (load, save, staleness checks, anchor) is shared by `EntityIndex` and `ReverseIndex`; the `.entities` bytes are pinned by a golden test, so the format is unchanged
+
 ## [0.5.0] - 2026-12-07
 
 ### Added
