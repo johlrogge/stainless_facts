@@ -146,6 +146,8 @@ use std::hash::Hash;
 
 mod aggregates;
 pub use aggregates::{FoldingAggregates, FoldingAggregatesCheckpoint};
+#[cfg(test)]
+mod prune_tests;
 
 type AttrPredicate<A> = Box<dyn Fn(A) -> bool + Send + Sync>;
 type RuleFn<K> = dyn Fn(&AttrKey<K>) -> AttrRule + Send + Sync;
