@@ -1,11 +1,17 @@
 use crate::{
-    io::{FactStreamReader, FactStreamWriter, ReadError, WriteError},
-    Fact, StreamPosition,
+    io::{
+        FactStreamReader, FactStreamWriter, FilePruneReport, PruneError, PruneFile, ReadError,
+        WriteError,
+    },
+    prune::RefState,
+    refs::RefSchema,
+    Fact, PruneRule, RefPolicy, StreamPosition,
 };
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
+    hash::Hash,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -348,6 +354,74 @@ where
             }
         }
         Ok(latest)
+    }
+}
+
+impl<E, V, S> FactStore<E, V, S>
+where
+    E: Serialize + DeserializeOwned + Clone + Eq + Hash,
+    V: Serialize + DeserializeOwned + Clone + Eq,
+    S: Serialize + DeserializeOwned + Clone,
+{
+    /// Prune the store's stream with `rule`, without refs: a
+    /// [`PruneFile::run`] with the store's path and lock timeout, and the
+    /// defaults otherwise (unreadable lines fail it). Build a [`PruneFile`]
+    /// on [`path`](Self::path) for the other options.
+    ///
+    /// Appends through this store wait for the prune (it holds the store's
+    /// append mutex), and writers elsewhere wait for the stream's lock. The
+    /// cached latest timestamp is kept: a prune only removes facts, so it
+    /// stays at or after the latest one in the file, and appends stay
+    /// ordered.
+    ///
+    /// **The rule must not call back into this store** (no
+    /// [`append`](Self::append), and no
+    /// [`latest_timestamp`](Self::latest_timestamp), which waits for the
+    /// same mutex): the mutex is not reentrant, so that deadlocks. Compute
+    /// a cut-off before calling, and pass it into the rule.
+    ///
+    /// # Errors
+    ///
+    /// See [`PruneError`]; a store whose file does not exist yet fails with
+    /// [`PruneError::Io`] (not found).
+    pub fn prune<P>(&self, rule: P) -> Result<FilePruneReport<E>, PruneError>
+    where
+        P: PruneRule<E, V, S>,
+    {
+        self.prune_file(PruneFile::new(&self.path), rule)
+    }
+
+    /// [`prune`](Self::prune) following component refs and pins under
+    /// `policy`; see [`PruneFile::with_refs`]. The same warning applies:
+    /// the rule must not call back into this store.
+    ///
+    /// # Errors
+    ///
+    /// As for [`prune`](Self::prune).
+    pub fn prune_with_refs<P>(
+        &self,
+        policy: RefPolicy<E, V::Attr>,
+        rule: P,
+    ) -> Result<FilePruneReport<E>, PruneError>
+    where
+        E: Ord,
+        V: RefSchema<E>,
+        P: PruneRule<E, V, S>,
+    {
+        self.prune_file(PruneFile::new(&self.path).with_refs(policy), rule)
+    }
+
+    fn prune_file<R, P>(
+        &self,
+        file: PruneFile<E, V, S, R>,
+        rule: P,
+    ) -> Result<FilePruneReport<E>, PruneError>
+    where
+        R: RefState<E, V>,
+        P: PruneRule<E, V, S>,
+    {
+        let _appends = self.latest_timestamp.lock();
+        file.lock_timeout(self.lock_timeout).run(rule)
     }
 }
 

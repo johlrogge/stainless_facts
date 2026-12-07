@@ -72,13 +72,78 @@ fn write_atomically_numbered(
     write(&mut file)?;
     copy_permissions(path, &file)?;
     file.sync_all()?;
+    faults::hit(faults::Stage::AfterTempSync)?;
     drop(file);
+    faults::hit(faults::Stage::BeforeRename)?;
     std::fs::rename(&temp.path, path)?;
     temp.renamed = true;
+    faults::hit(faults::Stage::AfterRename)?;
     if sync_dir {
         sync_parent_dir(path)?;
     }
     Ok(())
+}
+
+/// Fault injection for crash tests: a test installs a hook on its own
+/// thread, and the code under test calls [`hit`](faults::hit) at named
+/// stages. Outside tests, `hit` does nothing.
+pub(crate) mod faults {
+    /// A point where a test can inject a fault.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) enum Stage {
+        /// A prune holds the stream's lock and has checked its identity.
+        Locked,
+        /// A prune has written part of its temporary file.
+        MidWrite,
+        /// [`write_atomically`](super::write_atomically) has flushed its
+        /// temporary file.
+        AfterTempSync,
+        /// [`write_atomically`](super::write_atomically) is about to rename.
+        BeforeRename,
+        /// [`write_atomically`](super::write_atomically) has renamed, and
+        /// has not flushed the directory yet.
+        AfterRename,
+    }
+
+    #[cfg(test)]
+    type Hook = Box<dyn FnMut(Stage) -> std::io::Result<()>>;
+
+    #[cfg(test)]
+    thread_local! {
+        static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Install `hook` for this thread, replacing any other.
+    #[cfg(test)]
+    pub(crate) fn install(hook: impl FnMut(Stage) -> std::io::Result<()> + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Remove this thread's hook.
+    #[cfg(test)]
+    pub(crate) fn clear() {
+        HOOK.with(|h| *h.borrow_mut() = None);
+    }
+
+    /// Run this thread's hook at `stage`, if any. A hook may fail or panic.
+    #[cfg(test)]
+    pub(crate) fn hit(stage: Stage) -> std::io::Result<()> {
+        // Taken out while it runs, so a panicking hook is not re-entered.
+        let hook = HOOK.with(|h| h.borrow_mut().take());
+        let Some(mut hook) = hook else {
+            return Ok(());
+        };
+        let result = hook(stage);
+        HOOK.with(|h| *h.borrow_mut() = Some(hook));
+        result
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) fn hit(_: Stage) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A temporary file created by this call, removed on drop unless it was

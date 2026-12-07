@@ -2,16 +2,22 @@
 //
 // Sync I/O with io feature, async I/O with tokio feature
 
-// Used by the entity index; with `io` alone it is only exercised by tests.
-#[cfg_attr(not(feature = "index"), allow(dead_code))]
+// Atomic file replacement, used by the entity index and by prune.
 pub(crate) mod atomic;
 mod common;
 
 // Sync I/O - available whenever this module is (io feature)
 mod sync;
 #[cfg(feature = "index")]
-pub(crate) use sync::{lines_at, LineCursor};
+pub(crate) use sync::lines_at;
+pub(crate) use sync::LineCursor;
 pub use sync::{read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter};
+
+// Rewriting a stream to its live view (ADR-004)
+mod prune;
+pub use prune::{
+    FilePruneReport, LineError, Outcome, PruneError, PruneFile, Unreadable, UnreadableLine,
+};
 
 // Async I/O - only with tokio feature
 #[cfg(feature = "tokio")]

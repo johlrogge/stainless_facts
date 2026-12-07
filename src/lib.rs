@@ -31,6 +31,14 @@ pub use refs::{
 pub mod live;
 pub use live::{Asserted, EarliestWins, LatestWins, Live, LiveSet, Retracted, Stamp, Union};
 
+// Prune planning (ADR-004) - core, no feature needed
+pub mod prune;
+pub use prune::{
+    by_view, prune, prune_with_refs, rule, Context, DanglingRef, Disposition, DropReason,
+    EntityView, LiveValue, NoRefs, Plan, PruneReport, PruneRule, PrunedFacts, Pruner, RefPolicy,
+    Refs, Retention, Verdict,
+};
+
 // Sync I/O - only with io feature
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
@@ -42,7 +50,8 @@ pub mod store;
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
 pub use io::{
-    read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter, ReadError, WriteError,
+    read_facts_at, read_lines_at, FactStreamReader, FactStreamWriter, FilePruneReport, LineError,
+    Outcome, PruneError, PruneFile, ReadError, Unreadable, UnreadableLine, WriteError,
 };
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
