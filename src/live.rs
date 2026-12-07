@@ -132,21 +132,23 @@ use serde::{Deserialize, Serialize};
 
 /// When a value was asserted, as seen by one [`LiveSet`].
 ///
-/// Ordered by `(at, seq)`: by the fact's timestamp, then by `seq`, the set's
-/// own assert counter, which breaks ties on equal timestamps by log order.
-/// Every assert the set sees, new or redundant, takes the next `seq`, so no
-/// two stamps in one set are equal.
+/// Ordered by `(at, seq)`: by the fact's timestamp, then by `seq`, a counter
+/// increasing in log order across the sets compared, which breaks ties on
+/// equal timestamps by log order. A lone [`LiveSet`] uses its own assert
+/// counter: every assert the set sees, new or redundant, takes the next
+/// `seq`, so no two stamps in one set are equal.
 ///
-/// `seq` is fold-local: it counts the asserts this set has seen, and is
-/// never written to the log or used as identity. It is carried in the set's
-/// state, so a fold resumed from a checkpoint continues the count.
+/// `seq` is fold-local: it is never written to the log or used as identity.
+/// It is carried in the fold's state (a set's counter is part of the set),
+/// so a fold resumed from a checkpoint continues the count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Stamp {
     /// The timestamp of the asserting fact.
     pub at: DateTime<Utc>,
-    /// The set's assert counter at that assert: 0 for the first assert the
-    /// set saw, 1 for the next, and so on.
+    /// A counter increasing in log order across the sets compared; a lone
+    /// [`LiveSet`] uses its own: 0 for the first assert the set saw, 1 for
+    /// the next, and so on.
     pub seq: u64,
 }
 
@@ -292,7 +294,23 @@ impl<V: Eq, S> LiveSet<V, S> {
             at,
             seq: self.next_seq,
         };
-        self.next_seq += 1;
+        self.assert_stamped(value, stamp, source)
+    }
+
+    /// Assert `value` with a caller-supplied `stamp`, as
+    /// [`assert`](Self::assert) does with the set's own counter.
+    ///
+    /// The caller guarantees that `stamp.seq` strictly increases in log
+    /// order across every set whose stamps are compared, for example by
+    /// feeding them all from one counter. Within this set the ordering is
+    /// then identical to `assert`'s; the set's own counter moves past
+    /// `stamp.seq`, so a later `assert` still sorts after it.
+    pub(crate) fn assert_stamped(&mut self, value: V, stamp: Stamp, source: S) -> Asserted {
+        debug_assert!(
+            stamp.seq >= self.next_seq,
+            "seq must strictly increase in log order"
+        );
+        self.next_seq = stamp.seq + 1;
         if let Some(live) = self.live.iter_mut().find(|live| live.value == value) {
             // A backdated re-assert must not move `last` backwards.
             if stamp > live.last {
@@ -863,6 +881,78 @@ mod tests {
         assert_eq!(a.get(&140).map(|l| l.first.seq), Some(2));
     }
 
+    #[test]
+    fn assert_stamped_with_increasing_seqs_orders_like_assert() {
+        let ops = [
+            (120, 1, "scan"),
+            (130, 0, "user"),
+            (120, 1, "user"),
+            (140, 1, "late"),
+            (120, 0, "backdated"),
+        ];
+        let mut plain = LiveSet::new();
+        let mut stamped = LiveSet::new();
+        // Seqs with gaps, as from a counter shared with other sets.
+        for (i, (value, n, source)) in ops.into_iter().enumerate() {
+            let seq = 10 + 3 * i as u64;
+            assert_eq!(
+                stamped.assert_stamped(value, stamp(n, seq), source),
+                plain.assert(value, t(n), source)
+            );
+        }
+        stamped.retract(&130);
+        plain.retract(&130);
+
+        fn state(
+            set: &LiveSet<i32, &'static str>,
+        ) -> Vec<(i32, DateTime<Utc>, DateTime<Utc>, &'static str)> {
+            set.iter()
+                .map(|l| (l.value, l.first.at, l.last.at, l.source))
+                .collect()
+        }
+        assert_eq!(state(&stamped), state(&plain));
+        assert_eq!(
+            stamped.latest().map(|l| l.value),
+            plain.latest().map(|l| l.value)
+        );
+        assert_eq!(
+            stamped.earliest().map(|l| l.value),
+            plain.earliest().map(|l| l.value)
+        );
+        let live = stamped.get(&120).expect("120 is live");
+        assert_eq!((live.first, live.last), (stamp(1, 10), stamp(1, 16)));
+    }
+
+    #[test]
+    fn stamps_from_sets_fed_by_one_counter_compare_in_log_order() {
+        let mut a = LiveSet::new();
+        let mut b = LiveSet::new();
+        let mut clock = 0;
+        let mut next = || {
+            let seq = clock;
+            clock += 1;
+            seq
+        };
+        // One log, equal timestamps, interleaved over two sets.
+        a.assert_stamped("x", stamp(0, next()), "a1");
+        b.assert_stamped("y", stamp(0, next()), "b1");
+        a.assert_stamped("x", stamp(0, next()), "a2");
+        b.assert_stamped("z", stamp(0, next()), "b2");
+
+        let stamps = |set: &LiveSet<&str, &str>, value| {
+            let live = set.get(&value).expect("live");
+            (live.first, live.last)
+        };
+        let ((x_first, x_last), (y_first, _), (z_first, _)) =
+            (stamps(&a, "x"), stamps(&b, "y"), stamps(&b, "z"));
+        assert!(x_first < y_first);
+        assert!(y_first < x_last);
+        assert!(x_last < z_first);
+        // A later plain assert continues after the last supplied seq.
+        a.assert("w", t(0), "a3");
+        assert!(stamps(&a, "w").0 > x_last);
+    }
+
     mod laws {
         use super::*;
 
@@ -1078,6 +1168,31 @@ mod tests {
                     prop_assert_eq!(outcome.is_some(), op.assert);
                 }
                 prop_assert_eq!(set, fold(&ops));
+            }
+
+            #[test]
+            fn assert_stamped_with_increasing_seqs_folds_like_assert(
+                ops in ops(),
+                gaps in prop::collection::vec(1..4u64, 40),
+            ) {
+                let mut stamped = Set::new();
+                let mut seq = 0;
+                for (op, gap) in ops.iter().zip(&gaps) {
+                    seq += gap;
+                    if op.assert {
+                        stamped.assert_stamped(op.value, stamp(op.at, seq), op.source);
+                    } else {
+                        stamped.retract(&op.value);
+                    }
+                }
+                let state = |set: &Set| {
+                    set.iter()
+                        .map(|l| (l.value, l.first.at, l.last.at, l.source))
+                        .collect::<Vec<_>>()
+                };
+                let plain = fold(&ops);
+                prop_assert_eq!(state(&stamped), state(&plain));
+                prop_assert_eq!(views(&stamped), views(&plain));
             }
 
             #[test]

@@ -31,6 +31,17 @@ pub use refs::{
 pub mod live;
 pub use live::{Asserted, EarliestWins, LatestWins, Live, LiveSet, Retracted, Stamp, Union};
 
+// Per-entity ledger shared by prune and folding - core, crate-internal
+mod ledger;
+
+// Entity folding (ADR-005) - core, no feature needed
+pub mod folding;
+pub use folding::{
+    retract_folded, AttrKey, AttrRule, Claim, EntityStatus, FoldKey, FoldPolicy, FoldedAttr,
+    FoldedEntity, FoldedLive, Folding, FoldingAggregates, FoldingAggregatesCheckpoint,
+    FoldingCheckpoint, Lineage, Origin, Projection,
+};
+
 // Prune planning (ADR-004) - core, no feature needed
 pub mod prune;
 pub use prune::{

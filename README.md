@@ -25,6 +25,7 @@ Facts are aggregated into useful data structures using the `FactAggregator` trai
 - **I/O Support** (optional, `io` feature): Thread-safe fact storage with `FactStore`
 - **Entity Index** (optional, `index` feature): Read one entity's facts without scanning the stream
 - **Pruning**: Compact a stream to what is still live, by a rule you choose (planner in core, file rewrite with `io`); see [Pruning](#pruning)
+- **Entity Folding**: Read several entities as one (a re-hashed file, a duplicate identity) through a plain ref fact, as a view; nothing is rewritten and retracting the edge un-folds; see [Entity folding](#entity-folding)
 - **Incremental Sync**: Efficiently iterate from any timestamp for distributed systems
 - **Async Support** (optional, `tokio` feature): Tokio-based async readers/writers
 - **Schema Evolution**: Graceful handling of unknown attributes
@@ -809,6 +810,185 @@ let report = store.prune(rule(|_, view, _| match view.latest() {
 Each kept track ends up with a single `LastPlayed` assert. Check first with `dry_run`, and if you want a trace, append your own audit fact after a successful prune; prune writes none.
 
 **Modelling note.** Prune never merges distinct values. An occurrence modelled as `Played(ts)` per play ([ADR-001](docs/adr/001-retraction-identity-and-occurrence-modelling.md)) is a distinct value for every play, so a live entity keeps every one of them (first and latest line of each): a prune drops whole entities, it does not thin out the repeated occurrences of one that stays. If you want compaction, model the aggregate explicitly (`LastPlayed(ts)` replaced on update, or a `PlayCount(n)` replaced as it grows). Aggregates that depend on history, such as counters built from many lines, see fewer lines after a prune unless the rule asks to keep every line of a value with `PruneRule::retention` returning `Retention::AllLines`.
+
+## Entity folding
+
+Sometimes two entities turn out to be one: a file is re-downloaded and gets a new content hash, or a duplicate identity is discovered later. **Folding** reads them as one entity without losing who said what. `T` absorbs `X` through an ordinary ref fact on `T`, such as `Replaces(X)`. While that fact is live, `X` is *folded into* `T`, the *head*. Folding is a read-time view, a pure function of the log prefix, like cardinality in [ADR-001](docs/adr/001-retraction-identity-and-occurrence-modelling.md):
+
+- Nothing is rewritten or restamped, `X` gets no tombstone, and facts about `X` stay on `X`.
+- Refs to `X` are not rewritten either. Resolve them at read time with `head(&X)`, like a MusicBrainz redirect.
+- To un-fold, retract the edge. Facts written to `X` after the fold go back to `X` alone.
+
+The module is `folding` (not `fold`, which would clash with the aggregation sense of "fold"). It is core, with no I/O. See [ADR-005](docs/adr/005-entity-folding-view.md).
+
+### Declaring the edge
+
+The absorb edge is a plain ref in your `RefSchema` (`RefKind::Ref`, not a component). The *reader* says which ref attributes absorb, as `RefPolicy::pins` says which refs pin:
+
+```rust
+use stainless_facts::{FoldPolicy, Folding};
+
+// `Value::Replaces(old)` is a RefKind::Ref attribute, `RefAttr::Replaces`.
+let policy = FoldPolicy::new().absorbs(|attr| attr == RefAttr::Replaces);
+let mut folding: Folding<Entity, Value, String> = Folding::new(policy);
+
+for fact in &facts {
+    folding.observe(fact);          // in log order; observe_open takes OpenFacts
+}
+
+folding.status(&old);               // EntityStatus::FoldedInto(&new)
+folding.head(&old);                 // &new (the entity itself if not folded or unknown)
+folding.members(&new);              // &[new, old]: the head, then members in fold order
+```
+
+`status` is one of `Live`, `FoldedInto(&head)`, `Retired` (seen, no live value) or `Unknown`; the enum is `#[non_exhaustive]`, so match it with a wildcard arm. Refs inside `Attr::Unknown` values are never edges.
+
+**Competing claims.** If two entities claim the same `X`, the live edge with the earliest first stamp (timestamp, then log order) wins. The other is inert and listed by `claims()` (`Claim { by, target, holder }`). Retracting the winner hands `X` to the next claim. Self edges, repeated edges and cycles are inert too (the first edge of a cycle folds, the one closing it does not). Edges are directed, with no symmetric closure, and the claim policy is not configurable.
+
+### Reading a folded entity
+
+`folding.view(&e)` is `Some` exactly when `e` is `Live` (an unfolded live entity is a class of one); view a folded entity's `head` instead. It is computed on read, so keep the view while you read several attributes.
+
+How an attribute is read is a per-attribute `AttrRule` with two independent axes:
+
+- `Lineage`, which members contribute: `Merge` (all of them), `KeepTarget` (the head's own live entries for the attribute if it has any, else all members), `Drop` (only the head's).
+- `Projection`, which value is `current()`: `Latest`, `Earliest` or `Union` (the same choices as [Fold strategies](#fold-strategies)).
+
+Attributes are keyed by a type you choose that implements `FoldKey<V>`, typically a fieldless enum with a variant per attribute. The default key `()` puts every known attribute under one rule. An attribute this reader cannot decode is `AttrKey::Unknown(tag)` and goes through the same rule function, so it is yours to override; the default rule is `Latest` + `Merge`.
+
+```rust
+use stainless_facts::{AttrKey, AttrRule, FoldKey, FoldPolicy, Lineage, Projection};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind { Tag, Title, File, Purchase, Play, Other }
+
+impl FoldKey<Value> for Kind {
+    fn fold_key(value: &Value) -> Self {
+        match value {
+            Value::Tag(_) => Kind::Tag,
+            // ...
+        }
+    }
+}
+
+let policy = FoldPolicy::new()
+    .absorbs(|attr| attr == RefAttr::Replaces)
+    .rule(|key| match key {
+        AttrKey::Known(Kind::Tag) => AttrRule::new(Projection::Latest, Lineage::Merge),
+        AttrKey::Known(Kind::File) => AttrRule::new(Projection::Latest, Lineage::KeepTarget),
+        AttrKey::Known(Kind::Purchase | Kind::Play) => AttrRule::new(Projection::Union, Lineage::Merge),
+        _ => AttrRule::default(),
+    });
+let folding: Folding<Entity, Value, String, Kind> = Folding::new(policy);
+```
+
+`rule` replaces any earlier rule, and `AttrRule`, `Projection` and `Lineage` are `#[non_exhaustive]`, so build rules with `AttrRule::new`.
+
+```rust
+let view = folding.view(&new).unwrap();     // FoldedEntity
+let tags = view.attr(&AttrKey::Known(Kind::Tag));   // FoldedAttr
+tags.latest();      // Option<&FoldedLive>: greatest `last` stamp
+tags.earliest();    // least `first` stamp
+tags.union();       // every value, in first-stamp order
+tags.current();     // per the attribute's AttrRule::projection
+view.attrs();       // every non-empty attribute
+```
+
+Each `FoldedLive` carries the value, `first` and `last` stamps and the `source` of the latest assert (stamps compare across entities, so the view reads as if every contributing assert had been made on one entity), and `origins: Vec<Origin>`: the members the value is live on, each with its own stamps and source.
+
+### Removing a value
+
+A Retract cancels the equal live value only on the entity it is written to ([ADR-001](docs/adr/001-retraction-identity-and-occurrence-modelling.md)); the lineage is never searched, so what a retract means does not depend on fold state. "As if asserted on one entity" holds for asserts only. To remove a value from a folded view, write one Retract per origin; `retract_folded` does that:
+
+```rust
+use stainless_facts::retract_folded;
+
+let live = tags.union().iter().find(|l| l.value == &Attr::Known(Value::Tag("rock".into()))).unwrap();
+let retracts: Vec<OpenFact<_, _, _>> = retract_folded(live, now, "user".to_string());
+// append them in one batch
+```
+
+**KeepTarget caveat.** Under `KeepTarget` the origins of a value are the head alone while the head has entries for the attribute. Retracting the head's last entry makes the attribute fall back to the lineage, so the same value can reappear from a member. Retract it there too, or retract the edge.
+
+### Aggregates over folded entities
+
+`FoldingAggregates` runs your existing `FactAggregator` over folded entities, one aggregate per head. It keeps the contract of `aggregate_facts_into_with`:
+
+```rust
+use stainless_facts::FoldingAggregates;
+
+let mut tracks: FoldingAggregates<Entity, Value, String, Track> =
+    FoldingAggregates::new(FoldPolicy::new().absorbs(|a| a == RefAttr::Replaces));
+let touched = tracks.apply_facts(facts, |id| Track::new(id));   // apply_open_facts for OpenFacts
+
+tracks.get(&new);               // Some(&Track), None for a folded entity
+tracks.get_resolved(&old);      // Some((&new, &Track))
+tracks.status(&old);
+tracks.aggregates();            // heads and unfolded entities only
+tracks.folding();               // the Folding underneath
+```
+
+- An entity nothing is folded into gets its facts passed straight through. With no absorb edge ever asserted, the map is exactly what `aggregate_facts_into_with` gives.
+- On a head with members, a fact is passed through when the view changes exactly as the fact says, or skipped when the view does not read it. The fact's entity is then the *origin*, the member it was written to; the map key, and what `init` receives, is the head.
+- Anything else, and every change of the classes (an edge asserted or retracted), marks the head for a rebuild: `init(&head)`, then the view's live values replayed as asserts in stamp order, two lines per value and origin (first and latest). `init` is therefore also called on every rebuild.
+- The touched set is the `aggregate_facts_into` contract plus every entity whose status changed (which may be absent from the map afterwards).
+
+**Caveat.** A rebuild replays the live values, not the history. An aggregate whose state depends on more (a counter of every assert) sees that reduction once a class is folded or un-folded, as after a [prune](#pruning). An aggregate built on `LiveSet`s agrees with the view. The ledger keeps only the source of a value's latest assert, so the replayed first line carries that source too.
+
+### Checkpoint and resume
+
+`Folding` and `FoldingAggregates` serialize (deterministically) as a `FoldingCheckpoint` and a `FoldingAggregatesCheckpoint`, but are not `Deserialize` themselves, because the policy holds closures. Deserialize the checkpoint and resume it under the same policy; the heads, members and claims are derived again:
+
+```rust
+let saved = serde_json::to_string(&folding)?;
+let checkpoint: FoldingCheckpoint<Entity, Value, String> = serde_json::from_str(&saved)?;
+let folding = Folding::resume(checkpoint, policy);
+// FoldingAggregates::resume(checkpoint, policy), and keep passing the same `init`
+```
+
+Folding a prefix, checkpointing and folding the rest gives exactly the state of folding the whole log. Only deserialize what a `Folding` serialized.
+
+### Pruning folded entities
+
+A prune that **pins the absorb attribute** (`RefPolicy::pins`) leaves every folded view unchanged: live values, stamps, sources and relative order are preserved, and a kept head keeps its targets.
+
+```rust
+let policy = RefPolicy::new().pins(|attr| attr == RefAttr::Replaces);
+```
+
+Hazards, because v1 has no "follows" cascade:
+
+- Without the pin, a rule that drops an absorbed entity removes its values from the view.
+- Dropping the *winning* head of a competing claim hands `X` to a kept loser on the next fold.
+- Dropping a head un-folds its members. Pins cannot prevent this: pins keep targets of kept entities, not the heads themselves.
+- An entity with no live value is dropped (`DropReason::Empty`) whatever the rule says, so a `Retired` entity becomes `Unknown`.
+
+### Cost
+
+A `Folding` keeps a ledger per seen entity: every distinct value, and the live ones with their stamps and sources, the cost of a prune's first pass. A ledger finds a value by scanning the entity's distinct values linearly (shared with prune), which matters for an entity with very many distinct values, such as a play per ULID. A hashed lookup is a follow-up. An edge older than edges already seen makes `Folding` re-run the procedure over its connected component.
+
+### Recipe: a re-downloaded track (MDMA)
+
+A track is identified by its content hash. Re-downloading it produces a new hash. The new track asserts `Replaces(old)`:
+
+```rust
+let policy = FoldPolicy::new()
+    .absorbs(|attr| attr == RefAttr::Replaces)
+    .rule(|key| match key {
+        // Tags: by their real timestamps, whichever hash they were written to.
+        AttrKey::Known(Kind::Tag) => AttrRule::new(Projection::Latest, Lineage::Merge),
+        // Derived from the file on disk: the new file's values win while it has any.
+        AttrKey::Known(Kind::File) => AttrRule::new(Projection::Latest, Lineage::KeepTarget),
+        // Every purchase and every play counts, whichever hash it was on.
+        AttrKey::Known(Kind::Purchase | Kind::Play) => AttrRule::new(Projection::Union, Lineage::Merge),
+        _ => AttrRule::default(),
+    });
+```
+
+- `Tag` (`Latest` + `Merge`) resolves by real timestamps across both hashes.
+- File-derived attributes (`KeepTarget`) come from the new file once it has its own, and from the old one until then.
+- Purchase ids and plays (`Union` + `Merge`) are all kept. A play logged late on the *old* hash shows under the new one, with the old hash as its origin.
+- Retracting `Replaces(old)` undoes it: both entities read as they did before, and the late play stays on the old hash.
 
 ## Design Principles
 
