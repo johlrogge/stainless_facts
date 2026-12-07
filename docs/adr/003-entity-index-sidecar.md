@@ -72,7 +72,7 @@ The stream's reader contract fits it. Readers take no locks and see only complet
 
 ## Follow-ups
 - #16: `with_positions()` on the reader, using `LineCursor::next_line_with_start`.
-- #22: the reverse (VAET) index, in its own sidecar (ADR-002, amendment 2026-12-06).
+- #22: the reverse (VAET) index, in its own sidecar (ADR-002, amendment 2026-12-06). Specified by ADR-006, which also adds AVET (#23) and AEVT (#24) and extracts this ADR's machinery into a shared layer.
 
 ## References
 - Datomic index model, https://docs.datomic.com/indexes/index-model.html. EAVT is the entity-first index.
