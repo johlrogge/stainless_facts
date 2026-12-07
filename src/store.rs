@@ -4,7 +4,8 @@ use crate::{
         WriteError,
     },
     prune::RefState,
-    Fact, PruneRule, Pruner, StreamPosition,
+    refs::RefSchema,
+    Fact, PruneRule, RefPolicy, StreamPosition,
 };
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -362,7 +363,7 @@ where
     V: Serialize + DeserializeOwned + Clone + Eq,
     S: Serialize + DeserializeOwned + Clone,
 {
-    /// Prune the store's stream with `pruner` and `rule`: a
+    /// Prune the store's stream with `rule`, without refs: a
     /// [`PruneFile::run`] with the store's path and lock timeout, and the
     /// defaults otherwise (unreadable lines fail it). Build a [`PruneFile`]
     /// on [`path`](Self::path) for the other options.
@@ -373,13 +374,46 @@ where
     /// stays at or after the latest one in the file, and appends stay
     /// ordered.
     ///
+    /// **The rule must not call back into this store** (no
+    /// [`append`](Self::append), and no
+    /// [`latest_timestamp`](Self::latest_timestamp), which waits for the
+    /// same mutex): the mutex is not reentrant, so that deadlocks. Compute
+    /// a cut-off before calling, and pass it into the rule.
+    ///
     /// # Errors
     ///
     /// See [`PruneError`]; a store whose file does not exist yet fails with
     /// [`PruneError::Io`] (not found).
-    pub fn prune<R, P>(
+    pub fn prune<P>(&self, rule: P) -> Result<FilePruneReport<E>, PruneError>
+    where
+        P: PruneRule<E, V, S>,
+    {
+        self.prune_file(PruneFile::new(&self.path), rule)
+    }
+
+    /// [`prune`](Self::prune) following component refs and pins under
+    /// `policy`; see [`PruneFile::with_refs`]. The same warning applies:
+    /// the rule must not call back into this store.
+    ///
+    /// # Errors
+    ///
+    /// As for [`prune`](Self::prune).
+    pub fn prune_with_refs<P>(
         &self,
-        pruner: Pruner<E, V, S, StreamPosition, R>,
+        policy: RefPolicy<E, V::Attr>,
+        rule: P,
+    ) -> Result<FilePruneReport<E>, PruneError>
+    where
+        E: Ord,
+        V: RefSchema<E>,
+        P: PruneRule<E, V, S>,
+    {
+        self.prune_file(PruneFile::new(&self.path).with_refs(policy), rule)
+    }
+
+    fn prune_file<R, P>(
+        &self,
+        file: PruneFile<E, V, S, R>,
         rule: P,
     ) -> Result<FilePruneReport<E>, PruneError>
     where
@@ -387,9 +421,7 @@ where
         P: PruneRule<E, V, S>,
     {
         let _appends = self.latest_timestamp.lock();
-        PruneFile::new(&self.path, pruner)
-            .lock_timeout(self.lock_timeout)
-            .run(rule)
+        file.lock_timeout(self.lock_timeout).run(rule)
     }
 }
 

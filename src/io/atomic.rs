@@ -77,6 +77,7 @@ fn write_atomically_numbered(
     faults::hit(faults::Stage::BeforeRename)?;
     std::fs::rename(&temp.path, path)?;
     temp.renamed = true;
+    faults::hit(faults::Stage::AfterRename)?;
     if sync_dir {
         sync_parent_dir(path)?;
     }
@@ -100,6 +101,9 @@ pub(crate) mod faults {
         AfterTempSync,
         /// [`write_atomically`](super::write_atomically) is about to rename.
         BeforeRename,
+        /// [`write_atomically`](super::write_atomically) has renamed, and
+        /// has not flushed the directory yet.
+        AfterRename,
     }
 
     #[cfg(test)]

@@ -8,16 +8,18 @@
 use super::atomic::{faults, write_atomically};
 use super::common::{acquire_lock_blocking, same_file, MAX_REOPENS};
 use super::{LineCursor, ReadError, WriteError};
+use crate::codec::peek_entity_bytes;
 use crate::prune::RefState;
+use crate::refs::RefSchema;
 use crate::store::DEFAULT_LOCK_TIMEOUT;
-use crate::{Fact, NoRefs, PruneReport, PruneRule, Pruner, StreamPosition};
+use crate::{Fact, NoRefs, PruneReport, PruneRule, Pruner, RefPolicy, Refs, StreamPosition};
 use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use std::fmt;
 use std::fs::File;
 use std::hash::Hash;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -64,6 +66,13 @@ pub struct FilePruneReport<E> {
     /// nothing moved. Positions at or before it are still valid in the new
     /// stream and point at the same lines; a reader holding a later position
     /// must re-read from [`StreamPosition::START`].
+    ///
+    /// The library cannot tell a stale position from a good one: a position
+    /// past `first_change` may well land on a line boundary of the new
+    /// stream, and a reader opened there resumes silently somewhere else,
+    /// skipping or repeating facts. Compare stored positions with this
+    /// yourself. (Anchored checkpoints that can tell are a planned
+    /// follow-up.)
     pub first_change: StreamPosition,
     /// Lines kept verbatim because they did not decode
     /// ([`Unreadable::Keep`]).
@@ -126,12 +135,17 @@ type Approve<E> = Box<dyn FnOnce(&PruneReport<E>) -> bool + Send>;
 
 /// Prunes a fact stream file: rewrites it to the lines a [`Pruner`] keeps.
 ///
-/// Build it with [`new`](Self::new) and the builder methods, then call
+/// Build it with [`new`](Self::new) and the builder methods (with
+/// [`with_refs`](Self::with_refs) to follow component refs), then call
 /// [`run`](Self::run), or [`dry_run`](Self::dry_run) to see the plan
-/// without writing.
+/// without writing. It builds its own [`Pruner`], so the planner always
+/// starts fresh.
 ///
 /// # How a run works
 ///
+/// 0. Resolve the path ([`std::fs::canonicalize`]): if it is a symbolic
+///    link, the link is left as it is and the file it points to is the
+///    stream that is locked, read and replaced.
 /// 1. Open the stream and take its exclusive lock, waiting up to the
 ///    [`lock_timeout`](Self::lock_timeout). Writers wait for it, and may
 ///    fail with [`WriteError::LockTimeout`] while a prune runs.
@@ -150,7 +164,10 @@ type Approve<E> = Box<dyn FnOnce(&PruneReport<E>) -> bool + Send>;
 ///    [`Unreadable::Keep`], of the unreadable ones) into a temporary file
 ///    next to the stream, named `<stream>.prune.tmp.<pid>.<n>`, with the
 ///    stream's permissions; flush it, rename it over the stream and flush
-///    the directory. Blank lines are not copied.
+///    the directory. Blank lines are not copied. The new file is locked
+///    from before the rename until the directory is flushed, so a writer
+///    that opens the new stream in between waits until the rename is
+///    durable.
 /// 7. Release the lock, only now: this is the rewriter protocol of
 ///    [`FactStreamWriter`](crate::FactStreamWriter#replaced-streams), so a
 ///    writer that opened the old file before the rename appends to the new
@@ -180,8 +197,7 @@ type Approve<E> = Box<dyn FnOnce(&PruneReport<E>) -> bool + Send>;
 /// use chrono::{DateTime, Utc};
 /// use serde::{Deserialize, Serialize};
 /// use stainless_facts::{
-///     Context, EntityView, Fact, FactStreamWriter, Operation, Outcome, PruneFile, Pruner,
-///     StreamPosition, Verdict,
+///     rule, Fact, FactStreamWriter, Operation, Outcome, PruneFile, StreamPosition, Verdict,
 /// };
 ///
 /// #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,14 +218,13 @@ type Approve<E> = Box<dyn FnOnce(&PruneReport<E>) -> bool + Send>;
 /// ])?;
 ///
 /// let cut_off = at(5);
-/// let report = PruneFile::new(&path, Pruner::new()).run(
-///     |_: &String, view: &EntityView<'_, Value, String>, _: &Context<'_, String, Value, String>| {
-///         match view.latest() {
-///             Some(live) if live.last.at >= cut_off => Verdict::Keep,
-///             _ => Verdict::Drop,
-///         }
-///     },
-/// )?;
+/// // The types name the stream's entity, value and source.
+/// let report = PruneFile::<String, Value, String>::new(&path).run(rule(|_, view, _| {
+///     match view.latest() {
+///         Some(live) if live.last.at >= cut_off => Verdict::Keep,
+///         _ => Verdict::Drop,
+///     }
+/// }))?;
 ///
 /// assert_eq!(report.outcome, Outcome::Rewritten);
 /// assert_eq!(report.plan.kept_entities, 1);
@@ -236,24 +251,37 @@ impl<E, V, S, R> fmt::Debug for PruneFile<E, V, S, R> {
     }
 }
 
-impl<E, V, S, R> PruneFile<E, V, S, R> {
-    /// Prune the stream at `path` with `pruner`, which must not have
-    /// observed anything yet ([`Pruner::new`] or [`Pruner::with_refs`]).
-    pub fn new(path: impl Into<PathBuf>, pruner: Pruner<E, V, S, StreamPosition, R>) -> Self {
-        debug_assert_eq!(
-            pruner.observed(),
-            0,
-            "the pruner has already observed lines"
-        );
+impl<E, V, S> PruneFile<E, V, S> {
+    /// Prune the stream at `path`, without refs: every entity with a live
+    /// value is a root, decided by the rule. Use
+    /// [`with_refs`](Self::with_refs) to follow component refs.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            pruner,
+            pruner: Pruner::new(),
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
             unreadable: Unreadable::Fail,
             approve: None,
         }
     }
+}
 
+impl<E, V: RefSchema<E>, S> PruneFile<E, V, S> {
+    /// Follow component refs and pins under `policy`, as
+    /// [`Pruner::with_refs`] does: owned entities follow their owner, and
+    /// only roots are asked of the rule.
+    pub fn with_refs(self, policy: RefPolicy<E, V::Attr>) -> PruneFile<E, V, S, Refs<E, V>> {
+        PruneFile {
+            path: self.path,
+            pruner: Pruner::with_refs(policy),
+            lock_timeout: self.lock_timeout,
+            unreadable: self.unreadable,
+            approve: self.approve,
+        }
+    }
+}
+
+impl<E, V, S, R> PruneFile<E, V, S, R> {
     /// How long to wait for the stream's lock: [`DEFAULT_LOCK_TIMEOUT`]
     /// unless set. One deadline covers every attempt, across reopens.
     pub fn lock_timeout(mut self, timeout: Duration) -> Self {
@@ -318,31 +346,36 @@ where
     /// See [`PruneError`]. The stream is unchanged after any error but an
     /// I/O error flushing the directory after the rename.
     pub fn run<P: PruneRule<E, V, S>>(self, rule: P) -> Result<FilePruneReport<E>, PruneError> {
+        // Resolved once, so a symlinked stream keeps its link and its
+        // target is what is locked, checked and replaced.
+        let path = std::fs::canonicalize(&self.path)?;
         // One deadline for every attempt, across reopens.
         let started = Instant::now();
-        let mut file = File::open(&self.path)?;
+        let mut file = File::open(&path)?;
         for _ in 0..=MAX_REOPENS {
             let lock = acquire_lock_blocking(&file, self.lock_timeout, started)
                 .map_err(PruneError::Lock)?;
-            if same_file(&file, &self.path)? {
+            if same_file(&file, &path)? {
                 faults::hit(faults::Stage::Locked)?;
                 // The lock is held until the rename and the directory flush
                 // are done, and released on every way out.
-                let result = self.prune_locked(&file, rule);
+                let result = self.prune_locked(&file, &path, rule);
                 drop(lock);
                 return result;
             }
             // Replaced while we waited: release, reopen and try again.
             drop(lock);
-            file = File::open(&self.path)?;
+            file = File::open(&path)?;
         }
         Err(PruneError::Lock(WriteError::Replaced))
     }
 
-    /// Everything after taking the lock on `file`, the stream's file.
+    /// Everything after taking the lock on `file`, the stream's file at
+    /// the resolved `path`.
     fn prune_locked<P: PruneRule<E, V, S>>(
         mut self,
         file: &File,
+        path: &Path,
         rule: P,
     ) -> Result<FilePruneReport<E>, PruneError> {
         let mut scanned = scan(file, &mut self.pruner, true)?;
@@ -355,7 +388,18 @@ where
         }
 
         let keep_unreadable = self.unreadable == Unreadable::Keep;
-        let unreadable_kept = if keep_unreadable { scanned.total } else { 0 };
+        // Lines with no readable entity are kept where they are; the others
+        // went with their entity.
+        let unreadable_kept = if keep_unreadable {
+            let with_entity = scanned
+                .with_entity
+                .iter()
+                .filter(|at| kept.binary_search(at).is_ok())
+                .count();
+            scanned.at.len() + usize::from(scanned.torn.is_some()) + with_entity
+        } else {
+            0
+        };
         let old_len = scanned.len;
         if plan.dropped_lines == 0 {
             return Ok(FilePruneReport {
@@ -375,15 +419,24 @@ where
             len: old_len,
         };
         let mut copied = None;
+        // The new file's lock, held until the rename is durable: a writer
+        // that opens the new stream right after the rename waits until the
+        // directory is flushed, so its append cannot outlive a crash that
+        // undoes the rename.
+        let mut new_file_lock = None;
         write_atomically(
-            &self.path,
+            path,
             "prune",
             |out| {
+                let lock = out.try_clone()?;
+                fs2::FileExt::try_lock_exclusive(&lock)?;
+                new_file_lock = Some(lock);
                 copied = Some(copy(file, out, &keep)?);
                 Ok(())
             },
             true,
         )?;
+        drop(new_file_lock);
         let copied = copied.expect("written before the rename");
         Ok(FilePruneReport {
             outcome: Outcome::Rewritten,
@@ -404,8 +457,12 @@ struct Scanned {
     total: usize,
     /// The first unreadable lines, at most [`MAX_LISTED_UNREADABLE`].
     listed: Vec<UnreadableLine>,
-    /// The start of every unreadable complete line.
+    /// The start of every unreadable complete line whose entity could not
+    /// be read either: kept where it is under [`Unreadable::Keep`].
     at: Vec<u64>,
+    /// The unreadable complete lines whose entity could be read: they go
+    /// with their entity.
+    with_entity: Vec<StreamPosition>,
     /// The unterminated last line, if it is not blank (and counted).
     torn: Option<Vec<u8>>,
 }
@@ -463,6 +520,7 @@ where
         total: 0,
         listed: Vec::new(),
         at: Vec::new(),
+        with_entity: Vec::new(),
         torn: None,
     };
     let mut cursor =
@@ -474,12 +532,18 @@ where
         let at = StreamPosition::from_offset(start);
         let observed = Fact::<E, JsonValue, S>::decode_bytes(bytes)
             .and_then(|fact| pruner.observe_raw(at, &fact));
-        match observed {
-            Ok(()) => {}
-            Err(e) => {
-                scanned.at.push(start);
-                scanned.unreadable(start, LineError::Decode(e));
+        if let Err(e) = observed {
+            // A line a newer writer wrote, say, may still name its entity:
+            // then it stays with that entity, which is kept whole or
+            // dropped whole.
+            match peek_entity_bytes::<E>(bytes) {
+                Ok(entity) => {
+                    pruner.observe_unreadable(at, &entity);
+                    scanned.with_entity.push(at);
+                }
+                Err(_) => scanned.at.push(start),
             }
+            scanned.unreadable(start, LineError::Decode(e));
         }
     }
     let end = cursor.position().offset();
@@ -597,6 +661,23 @@ mod tests {
         Bpm(u16),
         Tag(String),
         At { x: u8 },
+        Part(String),
+    }
+
+    impl crate::RefSchema<String> for Val {
+        type Attr = ();
+        const REF_TAGS: &'static [&'static str] = &["Part"];
+
+        fn ref_target(&self) -> Option<((), &String)> {
+            match self {
+                Val::Part(child) => Some(((), child)),
+                _ => None,
+            }
+        }
+
+        fn kind(_: ()) -> crate::RefKind {
+            crate::RefKind::Component
+        }
     }
 
     type F = Fact<String, Val, String>;
@@ -624,10 +705,6 @@ mod tests {
 
     fn line(f: &F) -> String {
         format!("{}\n", f.to_line().unwrap())
-    }
-
-    fn pruner() -> Pruner<String, Val, String, StreamPosition> {
-        Pruner::new()
     }
 
     fn stream(dir: &tempfile::TempDir, content: &str) -> PathBuf {
@@ -671,7 +748,7 @@ mod tests {
         let path = stream(&dir, &format!("{l0}{l1}{l2}{l3}{l4}{l5}"));
         let old_len = std::fs::metadata(&path).unwrap().len();
 
-        let report = PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        let report = PruneFile::new(&path).run(keep_all).unwrap();
 
         assert_eq!(read(&path), format!("{l0}{l5}"));
         assert_eq!(report.outcome, Outcome::Rewritten);
@@ -698,7 +775,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = stream(&dir, &format!("{c0}{c1}{content}"));
 
-        let report = PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        let report = PruneFile::new(&path).run(keep_all).unwrap();
 
         assert_eq!(read(&path), format!("{c0}{c1}{kept}"));
         assert_eq!(report.plan.conflated, vec!["c1".to_owned()]);
@@ -708,7 +785,7 @@ mod tests {
         );
 
         // And a second prune agrees.
-        let again = PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        let again = PruneFile::new(&path).run(keep_all).unwrap();
         assert_eq!(again.outcome, Outcome::Unchanged);
         assert_eq!(again.plan.conflated, vec!["c1".to_owned()]);
     }
@@ -718,10 +795,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (content, kept) = t1_and_empty_t2();
         let path = stream(&dir, &content);
-        PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        PruneFile::new(&path).run(keep_all).unwrap();
         let before = std::fs::metadata(&path).unwrap();
 
-        let report = PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        let report = PruneFile::new(&path).run(keep_all).unwrap();
 
         assert_eq!(report.outcome, Outcome::Unchanged);
         assert_eq!(report.plan.dropped_lines, 0);
@@ -747,7 +824,7 @@ mod tests {
         let content = format!("{a}garbage\n{}", &content[a.len()..]);
         let path = stream(&dir, &content);
 
-        let result = PruneFile::new(&path, pruner()).run(keep_all);
+        let result = PruneFile::new(&path).run(keep_all);
 
         match result {
             Err(PruneError::Unreadable { total, lines }) => {
@@ -769,7 +846,7 @@ mod tests {
         let content = format!("{a}garbage\n{}", &content[a.len()..]);
         let path = stream(&dir, &content);
 
-        let report = PruneFile::new(&path, pruner())
+        let report = PruneFile::new(&path)
             .unreadable(Unreadable::Keep)
             .run(keep_all)
             .unwrap();
@@ -787,7 +864,7 @@ mod tests {
         let content = format!("{content}{torn}");
         let path = stream(&dir, &content);
 
-        match PruneFile::new(&path, pruner()).run(keep_all) {
+        match PruneFile::new(&path).run(keep_all) {
             Err(PruneError::Unreadable { total: 1, lines }) => {
                 assert_eq!(
                     lines[0].at,
@@ -799,10 +876,10 @@ mod tests {
         }
         assert_eq!(read(&path), content);
 
-        let plan = PruneFile::new(&path, pruner()).dry_run(keep_all).unwrap();
+        let plan = PruneFile::new(&path).dry_run(keep_all).unwrap();
         assert_eq!(plan.dropped_lines, 2);
 
-        let report = PruneFile::new(&path, pruner())
+        let report = PruneFile::new(&path)
             .unreadable(Unreadable::Keep)
             .run(keep_all)
             .unwrap();
@@ -827,7 +904,7 @@ mod tests {
                     }
                 });
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    PruneFile::new(&path, pruner()).run(keep_all)
+                    PruneFile::new(&path).run(keep_all)
                 }));
                 faults::clear();
 
@@ -839,7 +916,7 @@ mod tests {
                 assert_eq!(names(&dir), vec!["facts.stream"], "{stage:?}");
 
                 // The lock was released: the next prune goes through.
-                let report = PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+                let report = PruneFile::new(&path).run(keep_all).unwrap();
                 assert_eq!(report.outcome, Outcome::Rewritten);
                 assert_eq!(read(&path), kept);
             }
@@ -853,27 +930,174 @@ mod tests {
         path: &Path,
         during: impl FnOnce() -> T + Send,
     ) -> (FilePruneReport<String>, T) {
-        let (locked_tx, locked_rx) = mpsc::channel();
+        let (report, during, ()) = with_paused_prune_at(path, Stage::Locked, during, || {});
+        (report, during)
+    }
+
+    /// Run a prune that pauses at `stage`; `during` starts while it is
+    /// paused, and `while_paused` runs after a while, still paused. Its
+    /// result is returned rather than asserted on here, so the prune is
+    /// always resumed (a panic while it is paused would hang the test).
+    #[cfg(unix)]
+    fn with_paused_prune_at<T: Send, W>(
+        path: &Path,
+        stage: Stage,
+        during: impl FnOnce() -> T + Send,
+        while_paused: impl FnOnce() -> W,
+    ) -> (FilePruneReport<String>, T, W) {
+        let (paused_tx, paused_rx) = mpsc::channel();
         let (go_tx, go_rx) = mpsc::channel::<()>();
         std::thread::scope(|scope| {
             let pruning = scope.spawn(move || {
                 faults::install(move |at| {
-                    if at == Stage::Locked {
-                        locked_tx.send(()).unwrap();
+                    if at == stage {
+                        paused_tx.send(()).unwrap();
                         go_rx.recv().unwrap();
                     }
                     Ok(())
                 });
-                let report = PruneFile::new(path, pruner()).run(keep_all);
+                let report = PruneFile::new(path).run(keep_all);
                 faults::clear();
                 report
             });
-            locked_rx.recv().unwrap();
+            paused_rx.recv().unwrap();
             let during = scope.spawn(during);
             std::thread::sleep(Duration::from_millis(300));
+            let seen = while_paused();
             go_tx.send(()).unwrap();
-            (pruning.join().unwrap().unwrap(), during.join().unwrap())
+            (
+                pruning.join().unwrap().unwrap(),
+                during.join().unwrap(),
+                seen,
+            )
         })
+    }
+
+    /// Between the rename and the directory flush, a writer that opens the
+    /// new stream waits: the prune holds the new file's lock until the
+    /// rename is durable.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_of_the_new_stream_waits_until_the_rename_is_durable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (content, kept) = t1_and_empty_t2();
+        let path = stream(&dir, &content);
+        let late = fact("t3", Val::Bpm(1), 10, Operation::Assert);
+        let appended = AtomicBool::new(false);
+
+        let (report, written, appended_while_paused) = with_paused_prune_at(
+            &path,
+            Stage::AfterRename,
+            || {
+                let mut writer =
+                    FactStreamWriter::open_with_timeout(&path, Duration::from_secs(10)).unwrap();
+                let written = writer.write_batch(std::slice::from_ref(&late));
+                appended.store(true, Ordering::SeqCst);
+                written
+            },
+            || appended.load(Ordering::SeqCst),
+        );
+
+        assert!(
+            !appended_while_paused,
+            "appended before the directory flush"
+        );
+        written.unwrap();
+        assert_eq!(report.outcome, Outcome::Rewritten);
+        assert_eq!(read(&path), format!("{kept}{}", line(&late)));
+    }
+
+    #[test]
+    fn an_undecodable_line_whose_entity_decodes_goes_with_its_entity() {
+        // A newer writer's operation this reader cannot decode.
+        let upsert = |e: &str| {
+            format!(
+                "[\"{e}\",{{\"t\":\"Bpm\",\"v\":1}},\"2023-11-14T22:13:30Z\",\"me\",\"Upsert\"]\n"
+            )
+        };
+        let t1 = line(&fact("t1", Val::Bpm(120), 0, Operation::Assert));
+        let t3 = line(&fact("t3", Val::Bpm(3), 3, Operation::Assert));
+        let (empty_t2, _) = t1_and_empty_t2();
+        let empty_t2 = &empty_t2[t1.len()..];
+        let content = format!(
+            "{t1}{}{empty_t2}{t3}{}garbage\n",
+            upsert("t1"),
+            upsert("t3")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = stream(&dir, &content);
+
+        let report = PruneFile::new(&path)
+            .unreadable(Unreadable::Keep)
+            .run(dropping("t3"))
+            .unwrap();
+
+        // t1 is kept whole, its new line included; t3 goes whole; the line
+        // with no readable entity is kept where it was.
+        assert_eq!(read(&path), format!("{t1}{}garbage\n", upsert("t1")));
+        assert_eq!(report.plan.conflated, vec!["t1".to_owned()]);
+        assert_eq!(report.unreadable_kept, 2);
+
+        // Under the default, all three unreadable lines fail the run.
+        std::fs::write(&path, &content).unwrap();
+        match PruneFile::new(&path).run(dropping("t3")) {
+            Err(PruneError::Unreadable { total: 3, .. }) => {}
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_stream_keeps_its_link_and_its_target_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (content, kept) = t1_and_empty_t2();
+        let target = stream(&dir, &content);
+        let link = dir.path().join("link.stream");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let report = PruneFile::new(&link).run(keep_all).unwrap();
+
+        assert_eq!(report.outcome, Outcome::Rewritten);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert_eq!(read(&target), kept);
+    }
+
+    #[test]
+    fn with_refs_cascades_through_component_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = [
+            line(&fact("pos", Val::At { x: 1 }, 0, Operation::Assert)),
+            line(&fact(
+                "track",
+                Val::Part("pos".into()),
+                1,
+                Operation::Assert,
+            )),
+            line(&fact("other", Val::Bpm(1), 2, Operation::Assert)),
+        ];
+        let path = stream(&dir, &lines.concat());
+
+        let report = PruneFile::new(&path)
+            .with_refs(crate::RefPolicy::new())
+            .run(dropping("track"))
+            .unwrap();
+
+        assert_eq!(read(&path), lines[2]);
+        assert_eq!(
+            report.plan.dropped,
+            vec![
+                (
+                    "pos".to_owned(),
+                    crate::DropReason::Owner("track".to_owned())
+                ),
+                ("track".to_owned(), crate::DropReason::Rule)
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -925,7 +1149,7 @@ mod tests {
         let mut writer =
             FactStreamWriter::open_with_timeout(&path, Duration::from_secs(5)).unwrap();
 
-        PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        PruneFile::new(&path).run(keep_all).unwrap();
         let late = fact("t3", Val::Bpm(1), 10, Operation::Assert);
         writer.write_batch(std::slice::from_ref(&late)).unwrap();
 
@@ -945,7 +1169,7 @@ mod tests {
 
         let report = std::thread::scope(|scope| {
             let pruning = scope.spawn(|| {
-                PruneFile::new(&path, pruner())
+                PruneFile::new(&path)
                     .lock_timeout(Duration::from_secs(10))
                     .run(keep_all)
             });
@@ -976,7 +1200,7 @@ mod tests {
         reader.next().unwrap().unwrap();
         let after_b = reader.position();
 
-        let report = PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        let report = PruneFile::new(&path).run(keep_all).unwrap();
 
         assert_eq!(report.first_change, after_b);
         assert_eq!(report.new_len, after_b.offset());
@@ -1002,12 +1226,12 @@ mod tests {
         let path = stream(&dir, &content);
         let (mut index, _) = EntityIndex::<String>::open_or_build(&path).unwrap();
 
-        let report = PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        let report = PruneFile::new(&path).run(keep_all).unwrap();
         assert!(report.first_change.offset() < report.old_len);
         let update = index.update(&path).unwrap();
         assert!(matches!(update, Update::Rebuilt { .. }), "{update:?}");
 
-        let report = PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        let report = PruneFile::new(&path).run(keep_all).unwrap();
         assert_eq!(report.outcome, Outcome::Unchanged);
         let mut writer = FactStreamWriter::open(&path).unwrap();
         writer
@@ -1026,7 +1250,7 @@ mod tests {
         let path = stream(&dir, &content);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
 
-        PruneFile::new(&path, pruner()).run(keep_all).unwrap();
+        PruneFile::new(&path).run(keep_all).unwrap();
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
@@ -1040,7 +1264,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(None));
         let seen_by_hook = Arc::clone(&seen);
 
-        let result = PruneFile::new(&path, pruner())
+        let result = PruneFile::new(&path)
             .approve(move |report| {
                 *seen_by_hook.lock().unwrap() = Some(report.dropped_lines);
                 false
@@ -1052,7 +1276,7 @@ mod tests {
         assert_eq!(read(&path), content);
         assert_eq!(names(&dir), vec!["facts.stream"]);
 
-        let report = PruneFile::new(&path, pruner())
+        let report = PruneFile::new(&path)
             .approve(|_| true)
             .run(keep_all)
             .unwrap();
@@ -1068,14 +1292,12 @@ mod tests {
         let holder = File::open(&path).unwrap();
         fs2::FileExt::try_lock_exclusive(&holder).unwrap();
 
-        let plan = PruneFile::new(&path, pruner())
-            .dry_run(dropping("t1"))
-            .unwrap();
+        let plan = PruneFile::new(&path).dry_run(dropping("t1")).unwrap();
         assert_eq!(plan.dropped_lines, 3);
         assert_eq!(plan.kept_entities, 0);
         assert_eq!(read(&path), content);
 
-        let result = PruneFile::new(&path, pruner())
+        let result = PruneFile::new(&path)
             .lock_timeout(Duration::from_millis(100))
             .run(keep_all);
         assert!(
@@ -1090,7 +1312,7 @@ mod tests {
     fn a_missing_stream_is_an_io_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing.stream");
-        let result = PruneFile::new(&path, pruner()).run(keep_all);
+        let result = PruneFile::new(&path).run(keep_all);
         assert!(
             matches!(&result, Err(PruneError::Io(e)) if e.kind() == io::ErrorKind::NotFound),
             "{result:?}"
@@ -1111,12 +1333,35 @@ mod tests {
             ])
             .unwrap();
 
-        let report = store.prune(Pruner::new(), keep_all).unwrap();
+        let report = store.prune(keep_all).unwrap();
 
         assert_eq!(report.outcome, Outcome::Rewritten);
         let later = fact("t3", Val::Bpm(1), 3, Operation::Assert);
         store.append(later.clone()).unwrap();
         let facts: Vec<F> = store.iter().collect::<Result<_, _>>().unwrap();
         assert_eq!(facts, vec![a, later]);
+    }
+
+    #[test]
+    fn a_store_prunes_with_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: FactStore<String, Val, String> =
+            FactStore::open_or_create(dir.path().join("facts.stream")).unwrap();
+        let other = fact("other", Val::Bpm(1), 2, Operation::Assert);
+        store
+            .append_batch(&[
+                fact("pos", Val::At { x: 1 }, 0, Operation::Assert),
+                fact("track", Val::Part("pos".into()), 1, Operation::Assert),
+                other.clone(),
+            ])
+            .unwrap();
+
+        let report = store
+            .prune_with_refs(crate::RefPolicy::new(), dropping("track"))
+            .unwrap();
+
+        assert_eq!(report.plan.kept_entities, 1);
+        let facts: Vec<F> = store.iter().collect::<Result<_, _>>().unwrap();
+        assert_eq!(facts, vec![other]);
     }
 }

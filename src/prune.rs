@@ -125,7 +125,19 @@
 //!   loses nothing a finer schema would have kept and this one would not;
 //! - it is never dropped as [`DropReason::Empty`], since it may only look
 //!   empty under this schema, and the rule, which cannot judge an empty
-//!   view, is not asked about such an entity: it is kept.
+//!   view, is not asked about such an entity: it is kept;
+//! - if it is kept, it holds the target of every ref value it ever
+//!   asserted, component or plain, as a pin would (and so what those own):
+//!   a newer reader may still see the ref live, so its children and
+//!   referenced entities are not dropped out from under it.
+//!
+//! Otherwise ownership, the cascade and dangling refs are computed under
+//! the pruner's schema, from the refs it sees live.
+//!
+//! A line that does not decode as a fact at all, but whose entity does
+//! (as [`peek_entity`](crate::peek_entity) reads it), is treated the same
+//! way by `PruneFile` under its `Unreadable::Keep` option: its entity is
+//! conflated, so the line is kept with it or dropped with it.
 //!
 //! A second prune sees the same lines and decides the same. Values whose
 //! JSON differs but which any reader treats as equal (`1` and `1.0` in a
@@ -148,7 +160,7 @@
 //!
 //! ```
 //! use chrono::DateTime;
-//! use stainless_facts::{prune, Attr, Context, EntityView, Fact, Operation, Verdict};
+//! use stainless_facts::{prune, rule, Attr, Fact, Operation, Verdict};
 //!
 //! let at = |s: i64| DateTime::from_timestamp(1_700_000_000 + s, 0).unwrap();
 //! let fact = |e: u32, v: u16, s, op| Fact::new(e, Attr::Known(v), at(s), "me", op);
@@ -164,12 +176,10 @@
 //! let cut_off = at(4);
 //! let (kept, report) = prune(
 //!     &facts,
-//!     |_: &u32, view: &EntityView<'_, u16, &str>, _: &Context<'_, u32, u16, &str>| {
-//!         match view.latest() {
-//!             Some(live) if live.last.at >= cut_off => Verdict::Keep,
-//!             _ => Verdict::Drop,
-//!         }
-//!     },
+//!     rule(|_, view, _| match view.latest() {
+//!         Some(live) if live.last.at >= cut_off => Verdict::Keep,
+//!         _ => Verdict::Drop,
+//!     }),
 //! );
 //!
 //! let kept: Vec<_> = kept.collect();
@@ -227,9 +237,9 @@ pub enum Retention {
 /// are renumbered by a prune.
 ///
 /// Any `FnMut(&E, &EntityView<'_, V, S>, &Context<'_, E, V, S>) -> Verdict`
-/// is a rule with [`Retention::Live`] for every value. A closure passed
-/// straight to [`Pruner::plan`] or [`prune`] needs its parameter types
-/// written out.
+/// is a rule with [`Retention::Live`] for every value. Wrap a closure in
+/// [`rule`] (or [`by_view`]) so its parameter types are inferred; passed
+/// straight to [`Pruner::plan`] or [`prune`], it needs them written out.
 pub trait PruneRule<E, V, S> {
     /// Keep or drop `entity`, whose live values are `view`. `ctx` gives the
     /// views of other entities.
@@ -260,6 +270,28 @@ where
     ) -> Verdict {
         self(entity, view, ctx)
     }
+}
+
+/// Make a closure a [`PruneRule`], so its parameter types are inferred:
+/// `rule(|entity, view, ctx| ...)` instead of writing out
+/// `|entity: &E, view: &EntityView<'_, V, S>, ctx: &Context<'_, E, V, S>|`.
+/// It returns the closure unchanged.
+pub fn rule<E, V, S, F>(f: F) -> F
+where
+    F: FnMut(&E, &EntityView<'_, V, S>, &Context<'_, E, V, S>) -> Verdict,
+{
+    f
+}
+
+/// A [`PruneRule`] that looks only at the entity and its view, not at the
+/// [`Context`]: `by_view(|entity, view| ...)`.
+pub fn by_view<E, V, S, F>(
+    mut f: F,
+) -> impl FnMut(&E, &EntityView<'_, V, S>, &Context<'_, E, V, S>) -> Verdict
+where
+    F: FnMut(&E, &EntityView<'_, V, S>) -> Verdict,
+{
+    move |entity, view, _| f(entity, view)
 }
 
 /// The folded state of one entity: its distinct values, and the live ones
@@ -408,6 +440,7 @@ impl<'a, E: Eq + Hash, V, S> Context<'a, E, V, S> {
 
 /// Why an entity was dropped; see [`PruneReport::dropped`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DropReason<E> {
     /// It had no live value. The rule was not asked.
     Empty,
@@ -448,7 +481,8 @@ pub struct DanglingRef<E> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PruneReport<E> {
-    /// Lines observed.
+    /// Lines observed, including lines that did not decode but whose entity
+    /// did (which `PruneFile` keeps with their entity).
     pub lines: usize,
     /// Lines kept.
     pub kept_lines: usize,
@@ -730,6 +764,9 @@ struct Group<K> {
     /// The raw JSON of the assert that made the value live, while it is,
     /// for the conflation guard; only from [`Pruner::observe_raw`].
     representative: Option<JsonValue>,
+    /// Whether the value was ever asserted: a conflated entity holds the
+    /// targets of every ref it ever asserted.
+    asserted: bool,
 }
 
 /// The positions of one entity's lines, by group id.
@@ -738,9 +775,22 @@ struct Lines<K> {
     groups: Vec<Group<K>>,
     /// The asserts seen: mirrors the `LiveSet`'s `seq` counter.
     asserts: u64,
-    /// Whether two different raw values were treated as one: see the
+    /// Whether two different raw values were treated as one, or a line of
+    /// the entity could not be read: see the
     /// [conflation guard](mod@crate::prune#the-conflation-guard).
     conflated: bool,
+    /// Lines of the entity that could not be decoded, kept with it.
+    unreadable: Vec<K>,
+}
+
+impl<K> Lines<K> {
+    /// Every line of the entity.
+    fn all(&self) -> impl Iterator<Item = &K> + '_ {
+        self.groups
+            .iter()
+            .flat_map(|g| g.all.iter())
+            .chain(&self.unreadable)
+    }
 }
 
 /// A value borrowed from a [`Fact`] or an [`OpenFact`].
@@ -812,12 +862,6 @@ impl<E, V, S, K, R> fmt::Debug for Pruner<E, V, S, K, R> {
 }
 
 impl<E, V, S, K, R> Pruner<E, V, S, K, R> {
-    /// The number of lines observed so far.
-    #[cfg_attr(not(feature = "io"), allow(dead_code))]
-    pub(crate) fn observed(&self) -> usize {
-        self.observed
-    }
-
     fn with(refs: R) -> Self {
         Self {
             index: HashMap::new(),
@@ -938,6 +982,49 @@ where
         );
     }
 
+    /// Note a line that does not decode as a fact but whose entity does, at
+    /// position `at`: the entity is treated as conflated, so it is kept
+    /// whole (this line included) or dropped whole.
+    #[cfg_attr(not(feature = "io"), allow(dead_code))]
+    pub(crate) fn observe_unreadable(&mut self, at: K, entity: &E) {
+        self.advance(&at);
+        let id = self.slot(entity);
+        let lines = &mut self.lines[id];
+        lines.conflated = true;
+        lines.unreadable.push(at);
+    }
+
+    /// Count a line at `at`, checking that positions increase.
+    fn advance(&mut self, at: &K) {
+        debug_assert!(
+            self.last.as_ref().is_none_or(|last| last < at),
+            "positions must be strictly increasing in log order"
+        );
+        self.last = Some(at.clone());
+        self.observed += 1;
+    }
+
+    /// The id of `entity`, adding it if it is new.
+    fn slot(&mut self, entity: &E) -> usize {
+        if let Some(&id) = self.index.get(entity) {
+            return id;
+        }
+        let id = self.entities.len();
+        self.index.insert(entity.clone(), id);
+        self.entities.push(entity.clone());
+        self.cores.push(Core {
+            values: Vec::new(),
+            live: LiveSet::new(),
+        });
+        self.lines.push(Lines {
+            groups: Vec::new(),
+            asserts: 0,
+            conflated: false,
+            unreadable: Vec::new(),
+        });
+        id
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn observe_parts(
         &mut self,
@@ -949,35 +1036,13 @@ where
         operation: Operation,
         json: Option<&JsonValue>,
     ) {
-        debug_assert!(
-            self.last.as_ref().is_none_or(|last| *last < at),
-            "positions must be strictly increasing in log order"
-        );
-        self.last = Some(at.clone());
-        self.observed += 1;
+        self.advance(&at);
         // Refs inside unknown attributes are invisible, as for `RefIndex`.
         if let AttrRef::Known(known) = value {
             self.refs.observe(entity, known, operation);
         }
 
-        let id = match self.index.get(entity) {
-            Some(&id) => id,
-            None => {
-                let id = self.entities.len();
-                self.index.insert(entity.clone(), id);
-                self.entities.push(entity.clone());
-                self.cores.push(Core {
-                    values: Vec::new(),
-                    live: LiveSet::new(),
-                });
-                self.lines.push(Lines {
-                    groups: Vec::new(),
-                    asserts: 0,
-                    conflated: false,
-                });
-                id
-            }
-        };
+        let id = self.slot(entity);
         let core = &mut self.cores[id];
         let lines = &mut self.lines[id];
         let group_id = match core.values.iter().position(|v| value.matches(v)) {
@@ -989,6 +1054,7 @@ where
                     last: None,
                     all: Vec::new(),
                     representative: None,
+                    asserted: false,
                 });
                 core.values.len() - 1
             }
@@ -1003,7 +1069,10 @@ where
 
         match operation {
             Operation::Assert => {
-                // The `seq` this assert takes in the set.
+                group.asserted = true;
+                // The `seq` this assert takes in the set: `LiveSet::assert`
+                // gives every assert, new or redundant, the next `seq`
+                // (see `Stamp`), so counting asserts here mirrors it.
                 let seq = lines.asserts;
                 lines.asserts += 1;
                 match core.live.assert(group_id, timestamp, source.clone()) {
@@ -1109,52 +1178,52 @@ where
             rank[id] = r;
         }
 
-        // The cascade, cycles and pins, to a fixpoint. Members of a
-        // component cycle that no decided owner reaches, and pinned
-        // targets, are held kept from then on, so the kept set only grows
-        // and this terminates.
+        // The cascade and cycles. Members of a component cycle that no
+        // decided owner reaches are held kept, and the cascade runs again
+        // to decide what hangs off them.
         let mut held = vec![false; self.entities.len()];
         let mut found: Vec<Vec<usize>> = Vec::new();
-        let state = loop {
+        let mut state = loop {
             let state = self.cascade(&class, &direct, &children, &held);
             let undecided: Vec<usize> = order
                 .iter()
                 .copied()
                 .filter(|&id| state[id] == State::Undecided)
                 .collect();
-            if !undecided.is_empty() {
-                // Every undecided entity hangs off a cycle of undecided
-                // ones: keep the cycles, then decide what hangs off them.
-                let cycles = self.cycles(&rank, &undecided, &children);
-                debug_assert!(!cycles.is_empty(), "undecided entities without a cycle");
-                if cycles.is_empty() {
-                    undecided.iter().for_each(|&id| held[id] = true);
-                }
-                for &member in cycles.iter().flatten() {
-                    held[member] = true;
-                }
-                found.extend(cycles);
-                continue;
-            }
-            let mut changed = false;
-            for (id, s) in state.iter().enumerate() {
-                if *s != State::Keep {
-                    continue;
-                }
-                for (target, _, pins) in self.live_refs(id) {
-                    let Some(&t) = self.index.get(target) else {
-                        continue;
-                    };
-                    if pins && !held[t] && state[t].is_dropped_live() {
-                        held[t] = true;
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
+            if undecided.is_empty() {
                 break state;
             }
+            // Every undecided entity hangs off a cycle of undecided ones.
+            let cycles = self.cycles(&rank, &undecided, &children);
+            debug_assert!(!cycles.is_empty(), "undecided entities without a cycle");
+            if cycles.is_empty() {
+                undecided.iter().for_each(|&id| held[id] = true);
+            }
+            for &member in cycles.iter().flatten() {
+                held[member] = true;
+            }
+            found.extend(cycles);
         };
+
+        // Pins and conflated holds, to a fixpoint, by a worklist: a kept
+        // entity keeps what it holds, and what that owns, which may hold
+        // more. Every step only turns a dropped entity into a kept one, so
+        // this terminates, and (the cascade being monotone) it gives what
+        // re-running the cascade with the held entities would.
+        let mut queue: Vec<usize> = (0..self.entities.len())
+            .filter(|&id| state[id] == State::Keep)
+            .collect();
+        while let Some(id) = queue.pop() {
+            let held: Vec<usize> = self
+                .holds(id)
+                .filter_map(|target| self.index.get(target).copied())
+                .collect();
+            for target in held {
+                if state[target].is_dropped_live() {
+                    revive(target, &class, &direct, &children, &mut state, &mut queue);
+                }
+            }
+        }
         found.sort_by_key(|cycle| rank[cycle[0]]);
         let cycles: Vec<Vec<E>> = found
             .into_iter()
@@ -1196,7 +1265,7 @@ where
             if lines.conflated {
                 // The reduction is unsafe here: keep every line verbatim.
                 conflated.push(entity.clone());
-                kept.extend(lines.groups.iter().flat_map(|g| g.all.iter().cloned()));
+                kept.extend(lines.all().cloned());
                 continue;
             }
             for (value, group) in core.values.iter().zip(&lines.groups) {
@@ -1244,7 +1313,7 @@ where
         let core = &self.cores[id];
         let groups = &self.lines[id].groups;
         let key = if core.live.is_empty() || self.lines[id].conflated {
-            groups.iter().filter_map(|group| group.all.first()).min()
+            self.lines[id].all().min()
         } else {
             core.values
                 .iter()
@@ -1291,6 +1360,28 @@ where
                 Attr::Known(value) => self.refs.edge(value),
                 Attr::Unknown(_) => None,
             })
+    }
+
+    /// What kept entity `id` keeps besides what it owns: the targets of its
+    /// live pinning refs, and, if it is conflated, the targets of every ref
+    /// value it ever asserted (a finer schema may still see them live).
+    fn holds(&self, id: usize) -> impl Iterator<Item = &E> + '_ {
+        let pins = self
+            .live_refs(id)
+            .filter(|(_, _, pins)| *pins)
+            .map(|(target, _, _)| target);
+        let core = &self.cores[id];
+        let lines = &self.lines[id];
+        let conflated = core
+            .values
+            .iter()
+            .zip(&lines.groups)
+            .filter(move |(_, group)| lines.conflated && group.asserted)
+            .filter_map(move |(value, _)| match value {
+                Attr::Known(value) => self.refs.edge(value).map(|(target, _, _)| target),
+                Attr::Unknown(_) => None,
+            });
+        pins.chain(conflated)
     }
 
     /// Propagate the direct decisions down component refs: an owned entity
@@ -1356,46 +1447,118 @@ where
         state
     }
 
-    /// The component cycles among the `undecided` entities (given in plan
-    /// order): their strongly connected components with a cycle, each in
-    /// plan order, ordered by their first member.
+    /// The component cycles among the `undecided` entities: their strongly
+    /// connected components with a cycle (more than one member, or a
+    /// self-loop), each in plan order, ordered by their first member.
+    ///
+    /// Tarjan's algorithm, iterative so a long chain of owners cannot
+    /// overflow the stack: linear in the undecided entities and their
+    /// component refs.
     fn cycles(
         &self,
         rank: &[usize],
         undecided: &[usize],
         children: &[Vec<usize>],
     ) -> Vec<Vec<usize>> {
-        let in_scope: HashSet<usize> = undecided.iter().copied().collect();
-        let reach = |from: usize| -> HashSet<usize> {
-            let mut seen = HashSet::new();
-            let mut stack = vec![from];
-            while let Some(id) = stack.pop() {
-                for &child in &children[id] {
-                    if in_scope.contains(&child) && seen.insert(child) {
-                        stack.push(child);
-                    }
-                }
-            }
-            seen
-        };
-        let reaches: HashMap<usize, HashSet<usize>> =
-            undecided.iter().map(|&id| (id, reach(id))).collect();
-        let mut placed = HashSet::new();
+        const UNSEEN: usize = usize::MAX;
+        let n = self.entities.len();
+        let mut in_scope = vec![false; n];
+        undecided.iter().for_each(|&id| in_scope[id] = true);
+        let mut index = vec![UNSEEN; n];
+        let mut low = vec![0; n];
+        let mut on_stack = vec![false; n];
+        let mut stack = Vec::new();
+        let mut next = 0;
         let mut cycles = Vec::new();
-        for &id in undecided {
-            if placed.contains(&id) || !reaches[&id].contains(&id) {
+
+        for &root in undecided {
+            if index[root] != UNSEEN {
                 continue;
             }
-            let mut members: Vec<usize> = reaches[&id]
-                .iter()
-                .copied()
-                .filter(|other| reaches[other].contains(&id))
-                .collect();
-            members.sort_by_key(|&m| rank[m]);
-            placed.extend(members.iter().copied());
-            cycles.push(members);
+            // (entity, how many of its children were looked at)
+            let mut work = vec![(root, 0)];
+            index[root] = next;
+            low[root] = next;
+            next += 1;
+            stack.push(root);
+            on_stack[root] = true;
+            while let Some(&mut (id, ref mut seen)) = work.last_mut() {
+                if let Some(&child) = children[id].get(*seen) {
+                    *seen += 1;
+                    if !in_scope[child] {
+                        continue;
+                    }
+                    if index[child] == UNSEEN {
+                        index[child] = next;
+                        low[child] = next;
+                        next += 1;
+                        stack.push(child);
+                        on_stack[child] = true;
+                        work.push((child, 0));
+                    } else if on_stack[child] {
+                        low[id] = low[id].min(index[child]);
+                    }
+                    continue;
+                }
+                work.pop();
+                if let Some(&(parent, _)) = work.last() {
+                    low[parent] = low[parent].min(low[id]);
+                }
+                if low[id] != index[id] {
+                    continue;
+                }
+                let mut members = Vec::new();
+                loop {
+                    let member = stack.pop().expect("the component is on the stack");
+                    on_stack[member] = false;
+                    members.push(member);
+                    if member == id {
+                        break;
+                    }
+                }
+                if members.len() > 1 || children[id].contains(&id) {
+                    members.sort_by_key(|&m| rank[m]);
+                    cycles.push(members);
+                }
+            }
         }
+        cycles.sort_by_key(|cycle| rank[cycle[0]]);
         cycles
+    }
+}
+
+/// Keep the dropped entity `id`, and propagate down component refs what
+/// the cascade would: an owned entity follows it, and a conflicted one its
+/// disposition keeps now has a kept owner. Every entity kept is queued.
+fn revive<E>(
+    id: usize,
+    class: &[Class],
+    direct: &[State<E>],
+    children: &[Vec<usize>],
+    state: &mut [State<E>],
+    queue: &mut Vec<usize>,
+) where
+    E: PartialEq,
+{
+    state[id] = State::Keep;
+    queue.push(id);
+    let mut stack = vec![id];
+    while let Some(owner) = stack.pop() {
+        for &child in &children[owner] {
+            if !matches!(state[child], State::Drop(_)) {
+                continue;
+            }
+            let follows = match &class[child] {
+                Class::Owned(_) => true,
+                Class::Conflicted(_) => direct[child] == State::Keep,
+                Class::Empty | Class::Orphan { .. } => false,
+            };
+            if follows {
+                state[child] = State::Keep;
+                queue.push(child);
+                stack.push(child);
+            }
+        }
     }
 }
 
@@ -1837,6 +2000,35 @@ mod tests {
         let mut pruner = Pruner::<u8, u8, u8, usize>::new();
         pruner.observe_open(1, &a(1, known(1), 0));
         pruner.observe_open(1, &a(1, known(2), 0));
+    }
+
+    #[test]
+    fn rule_and_by_view_need_no_annotations() {
+        let facts = vec![a(1, known(1), 0), a(2, known(2), 1), a(2, known(3), 2)];
+        let (out, report) = prune(
+            &facts,
+            by_view(|_, view| {
+                if view.len() == 1 {
+                    Verdict::Keep
+                } else {
+                    Verdict::Drop
+                }
+            }),
+        );
+        assert_eq!(out.collect::<Vec<_>>(), vec![&facts[0]]);
+        assert_eq!(report.dropped, vec![(2, DropReason::Rule)]);
+
+        let mut asked = 0;
+        let (out, _) = prune(
+            &facts,
+            rule(|_, _, ctx| {
+                asked += 1;
+                assert_eq!(ctx.owner(&1), Owner::Orphan);
+                Verdict::Keep
+            }),
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(asked, 2);
     }
 
     #[test]
@@ -2343,6 +2535,50 @@ mod tests {
         }
 
         #[test]
+        fn a_kept_conflated_entity_holds_every_ref_it_ever_asserted() {
+            // Under this schema 1's retracts cancel its Part(2) and
+            // Link(3); a newer reader, which sees `extra`, keeps both refs.
+            let raw = |e: u8, v: JsonValue, at: i64, op| Fact::new(e, v, t(at), 0u8, op);
+            let facts = [
+                raw(1, json!({"t": "N", "v": 0}), 0, Operation::Assert),
+                raw(1, json!({"t": "Part", "v": 2}), 1, Operation::Assert),
+                raw(1, json!({"t": "Link", "v": 3}), 2, Operation::Assert),
+                raw(2, json!({"t": "N", "v": 0}), 3, Operation::Assert),
+                raw(3, json!({"t": "N", "v": 0}), 4, Operation::Assert),
+                raw(
+                    1,
+                    json!({"t": "Part", "v": 2, "extra": 0}),
+                    5,
+                    Operation::Retract,
+                ),
+                raw(
+                    1,
+                    json!({"t": "Link", "v": 3, "extra": 0}),
+                    6,
+                    Operation::Retract,
+                ),
+            ];
+            let mut pruner = Pruner::with_refs(Policy::new());
+            for (i, fact) in facts.iter().enumerate() {
+                pruner.observe_raw(i, fact).unwrap();
+            }
+            let mut asked = Vec::new();
+            let plan = pruner.plan(|e: &u8, _: &RView<'_>, _: &RCtx<'_>| {
+                asked.push(*e);
+                if *e == 1 {
+                    Verdict::Keep
+                } else {
+                    Verdict::Drop
+                }
+            });
+            // 2 is an orphan under this schema, so the rule is asked.
+            assert_eq!(asked, vec![1, 2, 3]);
+            assert_eq!(plan.kept(), &[0, 1, 2, 3, 4, 5, 6]);
+            assert_eq!(plan.report().conflated, vec![1]);
+            assert!(plan.report().dropped.is_empty());
+        }
+
+        #[test]
         fn an_empty_entity_is_not_asked_with_refs() {
             let facts = vec![
                 ra(1, Val::Part(2), 0),
@@ -2408,11 +2644,17 @@ mod tests {
             }
         }
 
-        /// The JSON of `value(kind, target)`, a struct sometimes with an
-        /// `extra` field this schema ignores.
+        /// The JSON of `value(kind, target)`, sometimes with an `extra`
+        /// field this schema ignores: inside a struct, or next to the tag
+        /// of a component or pinning ref.
         fn raw_value(kind: u8, target: u8, extra: Option<u8>) -> JsonValue {
             let mut json = serde_json::to_value(value(kind, target)).unwrap();
-            if let (Some(extra), Some(fields)) = (extra, json["v"].as_object_mut()) {
+            let fields = match kind {
+                7 => json["v"].as_object_mut(),
+                4 | 6 => json.as_object_mut(),
+                _ => None,
+            };
+            if let (Some(extra), Some(fields)) = (extra, fields) {
                 fields.insert("extra".to_owned(), json!(extra));
             }
             json
@@ -2883,9 +3125,10 @@ mod tests {
             /// order on the output as on the input, sees the same views, and
             /// so decides the same.
             ///
-            /// Exactly the same entities unless a pin or an `AskRule`
-            /// conflicted entity is involved: a pinned entity whose owner
-            /// was dropped is an orphan in the output, and a conflicted
+            /// Exactly the same entities unless a pin (or a conflated
+            /// entity's hold) or an `AskRule` conflicted entity is
+            /// involved: a pinned entity whose owner was dropped is an
+            /// orphan in the output, and a conflicted
             /// entity may have a single owner left. Then the entities asked
             /// in both runs are asked in the same order with the same views.
             #[test]
@@ -2905,7 +3148,11 @@ mod tests {
                     .into_iter()
                     .filter(|(e, _)| kept.contains(e))
                     .collect();
-                if !has_pins(&facts) && cfg.conflicted != Disposition::AskRule {
+                // A conflated entity's holds act like pins.
+                let strict = !has_pins(&facts)
+                    && conflated(&facts).is_empty()
+                    && cfg.conflicted != Disposition::AskRule;
+                if strict {
                     prop_assert_eq!(second.asked, first);
                 } else {
                     let in_first: BTreeSet<u8> = first.iter().map(|(e, _)| *e).collect();
@@ -2935,10 +3182,23 @@ mod tests {
                 prop_assert_eq!(asked.len(), rule.asked.len(), "asked twice");
                 // Live values of a kept entity (a conflated one may have none).
                 let live_of = |k: &u8| live.get(k).into_iter().flatten();
+                // Held by a kept entity: a live pin, or any ref a kept
+                // conflated entity ever asserted.
+                let open_facts = open(&facts);
                 let pinned = |t: u8| {
-                    kept.iter()
-                        .any(|k| live_of(k).any(|v| *v == Attr::Known(Val::Pin(t))))
+                    let pin = kept
+                        .iter()
+                        .any(|k| live_of(k).any(|v| *v == Attr::Known(Val::Pin(t))));
+                    let conflated_ref = open_facts.iter().any(|f| {
+                        kept.contains(f.entity())
+                            && conflated.contains(f.entity())
+                            && f.operation() == Operation::Assert
+                            && matches!(f.value(), Attr::Known(v)
+                                if v.ref_target().is_some_and(|(_, to)| *to == t))
+                    });
+                    pin || conflated_ref
                 };
+                let had_data = |e: &u8| live.contains_key(e) || conflated.contains(e);
                 // An entity empty only under this schema cannot be judged.
                 for e in conflated.iter().filter(|e| !live.contains_key(e)) {
                     prop_assert!(!asked.contains(e), "asked about conflated empty {}", e);
@@ -2961,9 +3221,57 @@ mod tests {
                             prop_assert!(pinned(e), "{} outlived its owner unpinned", e);
                         }
                     }
-                    if pinned(e) {
-                        prop_assert!(kept.contains(&e), "pinned {} dropped", e);
+                }
+                for e in facts.iter().map(|f| *f.entity()) {
+                    if pinned(e) && had_data(&e) {
+                        prop_assert!(kept.contains(&e), "held {} dropped", e);
                     }
+                }
+
+                // Every kept entity is kept for a reason.
+                let mut from_cycles: BTreeSet<u8> =
+                    report.cycles.iter().flatten().copied().collect();
+                loop {
+                    let reached: Vec<u8> = facts
+                        .iter()
+                        .map(|f| *f.entity())
+                        .filter(|e| !from_cycles.contains(e))
+                        .filter(|e| match refs.owner(e) {
+                            Owner::One(p) => from_cycles.contains(p),
+                            Owner::Conflicted(os) => os.iter().any(|o| from_cycles.contains(o)),
+                            Owner::Orphan => false,
+                        })
+                        .collect();
+                    if reached.is_empty() {
+                        break;
+                    }
+                    from_cycles.extend(reached);
+                }
+                for e in &kept {
+                    let owner = refs.owner(e);
+                    let rule_kept = asked.contains(e) && !dropped[usize::from(*e)];
+                    let disposition_kept = match &owner {
+                        Owner::Orphan => expects(cfg, *e) && cfg.orphans == Disposition::Keep,
+                        Owner::Conflicted(os) => {
+                            cfg.conflicted == Disposition::Keep
+                                && os.iter().any(|o| kept.contains(o))
+                        }
+                        Owner::One(_) => false,
+                    };
+                    let owned = matches!(owner, Owner::One(p) if kept.contains(p));
+                    let unjudged =
+                        conflated.contains(e) && !live.contains_key(e) && !asked.contains(e);
+                    prop_assert!(
+                        rule_kept
+                            || disposition_kept
+                            || owned
+                            || pinned(*e)
+                            || from_cycles.contains(e)
+                            || unjudged,
+                        "{} kept for no reason, owner {:?}",
+                        e,
+                        owner
+                    );
                 }
 
                 for (e, reason) in &report.dropped {

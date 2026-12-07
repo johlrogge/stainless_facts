@@ -34,8 +34,9 @@ pub use live::{Asserted, EarliestWins, LatestWins, Live, LiveSet, Retracted, Sta
 // Prune planning (ADR-004) - core, no feature needed
 pub mod prune;
 pub use prune::{
-    prune, prune_with_refs, Context, DanglingRef, Disposition, DropReason, EntityView, LiveValue,
-    NoRefs, Plan, PruneReport, PruneRule, PrunedFacts, Pruner, RefPolicy, Refs, Retention, Verdict,
+    by_view, prune, prune_with_refs, rule, Context, DanglingRef, Disposition, DropReason,
+    EntityView, LiveValue, NoRefs, Plan, PruneReport, PruneRule, PrunedFacts, Pruner, RefPolicy,
+    Refs, Retention, Verdict,
 };
 
 // Sync I/O - only with io feature
