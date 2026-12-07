@@ -38,7 +38,8 @@ mod ledger;
 pub mod fold;
 pub use fold::{
     retract_folded, AttrKey, AttrRule, Claim, EntityStatus, FoldKey, FoldPolicy, FoldedAttr,
-    FoldedEntity, FoldedLive, Folding, FoldingCheckpoint, Lineage, Origin, Projection,
+    FoldedEntity, FoldedLive, Folding, FoldingAggregates, FoldingAggregatesCheckpoint,
+    FoldingCheckpoint, Lineage, Origin, Projection,
 };
 
 // Prune planning (ADR-004) - core, no feature needed

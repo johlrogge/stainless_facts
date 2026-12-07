@@ -63,6 +63,14 @@
 //! entity. Retracts do not: remove a value with one Retract per origin,
 //! which [`retract_folded`] writes.
 //!
+//! # Aggregates
+//!
+//! [`FoldingAggregates`] keeps your [`FactAggregator`](crate::FactAggregator)
+//! per head over a `Folding`: facts on an entity nothing is folded into
+//! pass straight through, as in
+//! [`aggregate_facts_into_with`](crate::aggregate_facts_into_with), and a
+//! head with members is rebuilt from its view when a fold changes it.
+//!
 //! # Checkpoints
 //!
 //! A `Folding` serializes as a [`FoldingCheckpoint`]: the per-entity
@@ -135,6 +143,9 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
+
+mod aggregates;
+pub use aggregates::{FoldingAggregates, FoldingAggregatesCheckpoint};
 
 type AttrPredicate<A> = Box<dyn Fn(A) -> bool + Send + Sync>;
 type RuleFn<K> = dyn Fn(&AttrKey<K>) -> AttrRule + Send + Sync;
@@ -722,13 +733,19 @@ where
     /// [`observe`](Self::observe). An [`Attr::Unknown`] value goes into its
     /// entity's ledger like any other, but is never an absorb edge.
     pub fn observe_open(&mut self, fact: &OpenFact<E, V, S>) {
+        self.observe_open_tracked(fact);
+    }
+
+    /// [`observe_open`](Self::observe_open), reporting the fact's `seq` and
+    /// what changed structurally.
+    fn observe_open_tracked(&mut self, fact: &OpenFact<E, V, S>) -> Observed<E> {
         self.observe_parts(
             fact.entity(),
             AttrRef::from(fact.value()),
             *fact.timestamp(),
             fact.source(),
             fact.operation(),
-        );
+        )
     }
 
     fn observe_parts(
@@ -738,7 +755,7 @@ where
         at: DateTime<Utc>,
         source: &S,
         operation: Operation,
-    ) {
+    ) -> Observed<E> {
         // Every fact takes the next tick, so stamps compare across entities.
         let seq = self.state.clock;
         self.state.clock += 1;
@@ -748,8 +765,7 @@ where
         };
         let id = self.slot(entity);
         let ledger = &mut self.state.entities[id].1;
-        let touched = &mut self.state.touched;
-        touched.insert(entity.clone());
+        let mut changed = HashSet::new();
         match operation {
             Operation::Assert => {
                 let (group, _) = ledger.group_or_insert(|v| value.matches(v), || value.to_attr());
@@ -757,7 +773,7 @@ where
                 let asserted = ledger.assert_stamped(group, stamp, source.clone());
                 if let (Asserted::New, Some(target)) = (asserted, target) {
                     self.structure
-                        .connect(stamp, entity.clone(), target, touched);
+                        .connect(stamp, entity.clone(), target, &mut changed);
                 }
             }
             Operation::Retract => {
@@ -766,11 +782,20 @@ where
                     None => Retracted::Absent,
                 };
                 if let (Retracted::Cancelled(live), Some(_)) = (cancelled, target) {
-                    self.structure.disconnect(live.first, touched);
+                    self.structure.disconnect(live.first, &mut changed);
                 }
             }
         }
+        let touched = &mut self.state.touched;
+        touched.insert(entity.clone());
         touched.insert(self.structure.find(entity).clone());
+        touched.extend(changed.iter().cloned());
+        Observed { seq, changed }
+    }
+
+    /// The ledger of `entity`, if it was seen.
+    fn ledger(&self, entity: &E) -> Option<&Ledger<V, S>> {
+        self.index.get(entity).map(|&id| &self.state.entities[id].1)
     }
 
     /// The index of `entity`'s ledger, adding an empty one if it is new.
@@ -893,6 +918,23 @@ where
             rule: self.policy.rule.as_deref(),
         })
     }
+
+    /// The [`Lineage`] the policy gives the attribute of `value`.
+    fn lineage(&self, value: &Attr<V>) -> Lineage {
+        self.policy
+            .rule
+            .as_deref()
+            .map_or_else(AttrRule::default, |rule| rule(&AttrKey::of(value)))
+            .lineage
+    }
+}
+
+/// What observing one fact did, for [`FoldingAggregates`].
+struct Observed<E> {
+    /// The fact's tick of the clock.
+    seq: u64,
+    /// Every entity whose head changed, with its old and new heads.
+    changed: HashSet<E>,
 }
 
 /// The target of `value` if it is an absorb edge under `policy`.
@@ -1218,11 +1260,11 @@ mod tests {
     use crate::{RefKind, UnknownAttribute};
     use serde_json::json;
 
-    type Id = u8;
+    pub(super) type Id = u8;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "t", content = "v")]
-    enum Val {
+    pub(super) enum Val {
         Absorbs(Id),
         Link(Id),
         Name(u8),
@@ -1232,7 +1274,7 @@ mod tests {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    enum RefAttr {
+    pub(super) enum RefAttr {
         Absorbs,
         Link,
     }
@@ -1256,13 +1298,13 @@ mod tests {
 
     type F = Folding<Id, Val, u8>;
 
-    fn policy() -> FoldPolicy<RefAttr> {
+    pub(super) fn policy() -> FoldPolicy<RefAttr> {
         FoldPolicy::new().absorbs(|attr| attr == RefAttr::Absorbs)
     }
 
     /// The attribute of a [`Val`], for views.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    enum Kind {
+    pub(super) enum Kind {
         Absorbs,
         Link,
         Name,
@@ -1286,7 +1328,7 @@ mod tests {
 
     /// Tags: Union + Merge; files: Latest + KeepTarget; secrets: Earliest +
     /// Drop; the rest (names, links, edges, unknowns): the default.
-    fn rules(key: &AttrKey<Kind>) -> AttrRule {
+    pub(super) fn rules(key: &AttrKey<Kind>) -> AttrRule {
         match key {
             AttrKey::Known(Kind::Tag) => AttrRule::new(Projection::Union, Lineage::Merge),
             AttrKey::Known(Kind::File) => AttrRule::new(Projection::Latest, Lineage::KeepTarget),
@@ -1297,7 +1339,7 @@ mod tests {
 
     type FV = Folding<Id, Val, u8, Kind>;
 
-    fn view_policy() -> FoldPolicy<RefAttr, Kind> {
+    pub(super) fn view_policy() -> FoldPolicy<RefAttr, Kind> {
         policy().rule(rules)
     }
 
@@ -1534,7 +1576,7 @@ mod tests {
         );
     }
 
-    fn t(n: i64) -> DateTime<Utc> {
+    pub(super) fn t(n: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_700_000_000 + n, 0).expect("valid timestamp")
     }
 
@@ -1561,11 +1603,11 @@ mod tests {
         items.iter().copied().collect()
     }
 
-    const A: Id = 1;
-    const B: Id = 2;
-    const C: Id = 3;
-    const D: Id = 4;
-    const X: Id = 9;
+    pub(super) const A: Id = 1;
+    pub(super) const B: Id = 2;
+    pub(super) const C: Id = 3;
+    pub(super) const D: Id = 4;
+    pub(super) const X: Id = 9;
 
     #[test]
     fn a_chain_folds_into_the_first_head_and_lists_each_member_once() {
