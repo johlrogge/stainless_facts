@@ -94,7 +94,7 @@
 //! # Equivalence
 //!
 //! For every kept entity, any aggregate that splits its facts into
-//! [`LiveSet`]s by a function of the whole value re-folds to the same live
+//! [`LiveSet`](crate::LiveSet)s by a function of the whole value re-folds to the same live
 //! values, `first.at`, `last.at`, sources and stamp order, so the
 //! [`LatestWins`](crate::LatestWins), [`EarliestWins`](crate::EarliestWins)
 //! and [`Union`](crate::Union) views are unchanged. Only [`Stamp::seq`] is
@@ -187,7 +187,8 @@
 //! assert_eq!((report.lines, report.kept_lines, report.kept_entities), (6, 2, 1));
 //! ```
 
-use crate::live::{Asserted, Live, LiveSet, Retracted, Stamp};
+use crate::ledger::Ledger;
+use crate::live::{Asserted, Live, Retracted, Stamp};
 use crate::refs::{Owner, RefIndex, RefKind, RefSchema};
 use crate::{Attr, Fact, OpenFact, Operation, UnknownAttribute};
 use chrono::{DateTime, Utc};
@@ -294,17 +295,6 @@ where
     move |entity, view, _| f(entity, view)
 }
 
-/// The folded state of one entity: its distinct values, and the live ones
-/// by index into `values`.
-#[derive(Debug, Clone)]
-struct Core<V, S> {
-    /// Every distinct value seen on the entity, in first-seen order. A
-    /// value's index is its group id.
-    values: Vec<Attr<V>>,
-    /// The live group ids, under the ADR-001 rule.
-    live: LiveSet<usize, S>,
-}
-
 /// A live value of an entity, as a [`PruneRule`] sees it.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -327,9 +317,9 @@ impl<V, S> Clone for LiveValue<'_, V, S> {
 
 impl<V, S> Copy for LiveValue<'_, V, S> {}
 
-fn live_value<'a, V, S>(core: &'a Core<V, S>, live: &'a Live<usize, S>) -> LiveValue<'a, V, S> {
+fn live_value<'a, V, S>(ledger: &'a Ledger<V, S>, live: &'a Live<usize, S>) -> LiveValue<'a, V, S> {
     LiveValue {
-        value: &core.values[live.value],
+        value: ledger.value_of(live),
         first: live.first,
         last: live.last,
         source: &live.source,
@@ -337,9 +327,9 @@ fn live_value<'a, V, S>(core: &'a Core<V, S>, live: &'a Live<usize, S>) -> LiveV
 }
 
 /// The live values of one entity, as folded by a [`Pruner`]: like a
-/// [`LiveSet`] over every attribute of the entity.
+/// [`LiveSet`](crate::LiveSet) over every attribute of the entity.
 pub struct EntityView<'a, V, S> {
-    core: &'a Core<V, S>,
+    ledger: &'a Ledger<V, S>,
 }
 
 impl<V, S> Clone for EntityView<'_, V, S> {
@@ -360,62 +350,63 @@ impl<'a, V, S> EntityView<'a, V, S> {
     /// Every live value, in first-assert order: sorted by
     /// [`first`](LiveValue::first).
     pub fn iter(&self) -> impl Iterator<Item = LiveValue<'a, V, S>> + 'a {
-        let core = self.core;
-        core.live.iter().map(move |live| live_value(core, live))
+        let ledger = self.ledger;
+        ledger
+            .live()
+            .iter()
+            .map(move |live| live_value(ledger, live))
     }
 
     /// The most recently asserted live value: the greatest
     /// [`last`](LiveValue::last) stamp.
     pub fn latest(&self) -> Option<LiveValue<'a, V, S>> {
-        self.core
-            .live
+        self.ledger
+            .live()
             .latest()
-            .map(|live| live_value(self.core, live))
+            .map(|live| live_value(self.ledger, live))
     }
 
     /// The first asserted live value: the least
     /// [`first`](LiveValue::first) stamp.
     pub fn earliest(&self) -> Option<LiveValue<'a, V, S>> {
-        self.core
-            .live
+        self.ledger
+            .live()
             .earliest()
-            .map(|live| live_value(self.core, live))
+            .map(|live| live_value(self.ledger, live))
     }
 
     /// The number of live values.
     pub fn len(&self) -> usize {
-        self.core.live.len()
+        self.ledger.live().len()
     }
 
     /// Whether no value is live. A rule is never asked about such an entity,
     /// but [`Context::get`] can return one.
     pub fn is_empty(&self) -> bool {
-        self.core.live.is_empty()
+        self.ledger.live().is_empty()
     }
 }
 
 impl<'a, V: Eq, S> EntityView<'a, V, S> {
     /// The live value equal to `value`, if any.
     pub fn get(&self, value: &Attr<V>) -> Option<LiveValue<'a, V, S>> {
-        let group = self.core.values.iter().position(|v| v == value)?;
-        self.core
-            .live
-            .get(&group)
-            .map(|live| live_value(self.core, live))
+        self.ledger
+            .get(value)
+            .map(|live| live_value(self.ledger, live))
     }
 }
 
 /// What a [`PruneRule`] can see besides the entity it decides on.
 pub struct Context<'a, E, V, S> {
     index: &'a HashMap<E, usize>,
-    cores: &'a [Core<V, S>],
+    ledgers: &'a [Ledger<V, S>],
     refs: &'a (dyn RefState<E, V> + 'a),
 }
 
 impl<E, V, S> fmt::Debug for Context<'_, E, V, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Context")
-            .field("entities", &self.cores.len())
+            .field("entities", &self.ledgers.len())
             .finish_non_exhaustive()
     }
 }
@@ -425,7 +416,7 @@ impl<'a, E: Eq + Hash, V, S> Context<'a, E, V, S> {
     /// never saw it.
     pub fn get(&self, entity: &E) -> Option<EntityView<'a, V, S>> {
         self.index.get(entity).map(|&id| EntityView {
-            core: &self.cores[id],
+            ledger: &self.ledgers[id],
         })
     }
 
@@ -843,7 +834,7 @@ pub struct Pruner<E, V, S, K, R = NoRefs> {
     index: HashMap<E, usize>,
     /// Entities, in order of first appearance.
     entities: Vec<E>,
-    cores: Vec<Core<V, S>>,
+    ledgers: Vec<Ledger<V, S>>,
     lines: Vec<Lines<K>>,
     observed: usize,
     unknown_tags: BTreeSet<String>,
@@ -866,7 +857,7 @@ impl<E, V, S, K, R> Pruner<E, V, S, K, R> {
         Self {
             index: HashMap::new(),
             entities: Vec::new(),
-            cores: Vec::new(),
+            ledgers: Vec::new(),
             lines: Vec::new(),
             observed: 0,
             unknown_tags: BTreeSet::new(),
@@ -1012,10 +1003,7 @@ where
         let id = self.entities.len();
         self.index.insert(entity.clone(), id);
         self.entities.push(entity.clone());
-        self.cores.push(Core {
-            values: Vec::new(),
-            live: LiveSet::new(),
-        });
+        self.ledgers.push(Ledger::new());
         self.lines.push(Lines {
             groups: Vec::new(),
             asserts: 0,
@@ -1043,22 +1031,18 @@ where
         }
 
         let id = self.slot(entity);
-        let core = &mut self.cores[id];
+        let ledger = &mut self.ledgers[id];
         let lines = &mut self.lines[id];
-        let group_id = match core.values.iter().position(|v| value.matches(v)) {
-            Some(group_id) => group_id,
-            None => {
-                core.values.push(value.to_attr());
-                lines.groups.push(Group {
-                    first: None,
-                    last: None,
-                    all: Vec::new(),
-                    representative: None,
-                    asserted: false,
-                });
-                core.values.len() - 1
-            }
-        };
+        let (group_id, added) = ledger.group_or_insert(|v| value.matches(v), || value.to_attr());
+        if added {
+            lines.groups.push(Group {
+                first: None,
+                last: None,
+                all: Vec::new(),
+                representative: None,
+                asserted: false,
+            });
+        }
         let group = &mut lines.groups[group_id];
         // The conflation guard: a line the schema matches with the live
         // value, but whose raw JSON differs from the one that made it live.
@@ -1075,7 +1059,7 @@ where
                 // (see `Stamp`), so counting asserts here mirrors it.
                 let seq = lines.asserts;
                 lines.asserts += 1;
-                match core.live.assert(group_id, timestamp, source.clone()) {
+                match ledger.assert(group_id, timestamp, source.clone()) {
                     Asserted::New => {
                         group.first = Some(at.clone());
                         group.last = Some(at.clone());
@@ -1085,8 +1069,8 @@ where
                         lines.conflated |= differs(group);
                         // The set moved `last` to this assert iff it is more
                         // recent: then this line is the new L.
-                        let refreshed = core
-                            .live
+                        let refreshed = ledger
+                            .live()
                             .get(&group_id)
                             .is_some_and(|live| live.last.seq == seq);
                         if refreshed {
@@ -1096,7 +1080,7 @@ where
                 }
             }
             Operation::Retract => {
-                if let Retracted::Cancelled(_) = core.live.retract(&group_id) {
+                if let Retracted::Cancelled(_) = ledger.retract(group_id) {
                     lines.conflated |= differs(group);
                     group.first = None;
                     group.last = None;
@@ -1118,7 +1102,7 @@ where
     pub fn plan<P: PruneRule<E, V, S>>(&self, mut rule: P) -> Plan<E, K> {
         let ctx = Context {
             index: &self.index,
-            cores: &self.cores,
+            ledgers: &self.ledgers,
             refs: &self.refs,
         };
         // Plan order: by each entity's first would-be-kept line, which a
@@ -1160,10 +1144,10 @@ where
                 Disposition::Drop => State::Drop(reason),
                 // Only a conflated entity has no live value here: the rule
                 // cannot judge it, so it is kept.
-                Disposition::AskRule if self.cores[id].live.is_empty() => State::Keep,
+                Disposition::AskRule if self.ledgers[id].live().is_empty() => State::Keep,
                 Disposition::AskRule => {
                     let view = EntityView {
-                        core: &self.cores[id],
+                        ledger: &self.ledgers[id],
                     };
                     match rule.verdict(&self.entities[id], &view, &ctx) {
                         Verdict::Keep => State::Keep,
@@ -1242,7 +1226,7 @@ where
         let mut conflated = Vec::new();
         for &id in &order {
             let entity = &self.entities[id];
-            let core = &self.cores[id];
+            let ledger = &self.ledgers[id];
             if let State::Drop(reason) = &state[id] {
                 dropped.push((entity.clone(), reason.clone()));
                 continue;
@@ -1268,7 +1252,7 @@ where
                 kept.extend(lines.all().cloned());
                 continue;
             }
-            for (value, group) in core.values.iter().zip(&lines.groups) {
+            for (value, group) in ledger.values().iter().zip(&lines.groups) {
                 match rule.retention(value) {
                     Retention::AllLines => kept.extend(group.all.iter().cloned()),
                     Retention::Live => {
@@ -1310,12 +1294,13 @@ where
     /// the first line of an [`Retention::AllLines`] group is kept. A
     /// conflated entity keeps all its lines, so its first line.
     fn order_key<P: PruneRule<E, V, S>>(&self, id: usize, rule: &P) -> &K {
-        let core = &self.cores[id];
+        let ledger = &self.ledgers[id];
         let groups = &self.lines[id].groups;
-        let key = if core.live.is_empty() || self.lines[id].conflated {
+        let key = if ledger.live().is_empty() || self.lines[id].conflated {
             self.lines[id].all().min()
         } else {
-            core.values
+            ledger
+                .values()
                 .iter()
                 .zip(groups)
                 .filter_map(|(value, group)| match rule.retention(value) {
@@ -1330,7 +1315,7 @@ where
     /// How entity `id` is decided.
     fn classify(&self, id: usize) -> Class {
         // A conflated entity may look empty only under this schema.
-        if self.cores[id].live.is_empty() && !self.lines[id].conflated {
+        if self.ledgers[id].live().is_empty() && !self.lines[id].conflated {
             return Class::Empty;
         }
         let entity = &self.entities[id];
@@ -1353,10 +1338,11 @@ where
     /// The target, componentness and pinning of every live ref value of
     /// entity `id`, in first-assert order.
     fn live_refs(&self, id: usize) -> impl Iterator<Item = (&E, bool, bool)> + '_ {
-        let core = &self.cores[id];
-        core.live
+        let ledger = &self.ledgers[id];
+        ledger
+            .live()
             .iter()
-            .filter_map(move |live| match &core.values[live.value] {
+            .filter_map(move |live| match ledger.value_of(live) {
                 Attr::Known(value) => self.refs.edge(value),
                 Attr::Unknown(_) => None,
             })
@@ -1370,10 +1356,10 @@ where
             .live_refs(id)
             .filter(|(_, _, pins)| *pins)
             .map(|(target, _, _)| target);
-        let core = &self.cores[id];
+        let ledger = &self.ledgers[id];
         let lines = &self.lines[id];
-        let conflated = core
-            .values
+        let conflated = ledger
+            .values()
             .iter()
             .zip(&lines.groups)
             .filter(move |(_, group)| lines.conflated && group.asserted)
@@ -1670,7 +1656,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StreamPosition;
+    use crate::{LiveSet, StreamPosition};
     use proptest::prelude::*;
     use serde_json::{json, Value as JsonValue};
     use std::collections::BTreeMap;
