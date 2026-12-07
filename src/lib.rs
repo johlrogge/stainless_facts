@@ -31,6 +31,13 @@ pub use refs::{
 pub mod live;
 pub use live::{Asserted, EarliestWins, LatestWins, Live, LiveSet, Retracted, Stamp, Union};
 
+// Prune planning (ADR-004) - core, no feature needed
+pub mod prune;
+pub use prune::{
+    prune, Context, DropReason, EntityView, LiveValue, NoRefs, Plan, PruneReport, PruneRule,
+    PrunedFacts, Pruner, Retention, Verdict,
+};
+
 // Sync I/O - only with io feature
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
