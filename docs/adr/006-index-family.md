@@ -41,11 +41,11 @@ Accepted, 2026-12-07. Proposed 2026-12-07. Decisions 5, 6, 8 and 10 were made by
 
 6. **Value identity depends on the index (maintainer decision).**
    - **VAET** decodes `V` (it needs `ref_target` anyway) and uses `V`'s `Eq`, exactly like `RefIndex`.
-   - **AVET and AEVT** stay V-blind. They compare a canonical JSON encoding of the attribute's `v`:
-     - a small hand-written writer, with object keys sorted by bytes, `Number`'s display for numbers, and `-0.0` normalised to `0.0`;
+   - **AVET and AEVT** stay V-blind. They compare a canonical JSON encoding of the attribute's `v` (refined during #23; see Amendments):
+     - a small hand-written writer, with object keys sorted by bytes, ~~`Number`'s display for numbers, and `-0.0` normalised to `0.0`~~ (amended below: exact digits for integers, the nearest `f64` for other numbers, every zero `0`);
      - not serde_json's own re-serialisation, because a downstream crate can enable `preserve_order` or `arbitrary_precision` through feature unification;
-     - for unknown attributes this is exactly ADR-001's identity;
-     - for known attributes it can be finer than `V`'s `Eq` (for example `1` and `1.0` in an `f64` field), so the indexed live set can be a superset of the true one. That divergence is ADR-004 Decision 9's conflation, and it is documented.
+     - for unknown attributes this is exactly ADR-001's identity (up to the number normalisation, amended below);
+     - for known attributes it can be finer than `V`'s `Eq` (for example two integers beyond `f64`'s precision in an `f64` field), ~~so the indexed live set can be a superset of the true one~~ and also coarser (amended below: `1.0` and `1` are one value, which a `serde_json::Value` payload tells apart), so the indexed live set can be a subset or a superset of the true one. That divergence is ADR-004 Decision 9's conflation, and it is documented.
 
 7. **Fingerprints in the header.** A mismatch makes the sidecar unusable, so `open_or_build` rebuilds. The new error is `IndexError::HeaderMismatch { field, found, expected }`, which is additive because `IndexError` is `#[non_exhaustive]`.
 
@@ -53,7 +53,7 @@ Accepted, 2026-12-07. Proposed 2026-12-07. Decisions 5, 6, 8 and 10 were made by
    |---|---|
    | EAVT | `entity_type` |
    | VAET | `entity_type`, `value_type`, sorted `ref_tags`, `schema_version` |
-   | AVET | `entity_type`, sorted opted-in tags, a `canon` probe (the canonical output of fixed numbers, so a binary with different number features is rejected) |
+   | AVET | `entity_type`, sorted opted-in `tags`, `canon_version` and a `canon` probe (the canonical output of fixed samples, a safety net; amended below, as the encoding no longer depends on number features) |
    | AEVT | `entity_type` |
 
 8. **Schema version (maintainer decision).** `RefSchema` gets `const SCHEMA_VERSION: u32 = 0;`. It is defaulted, so the change is additive. A line whose tag is a ref tag but whose value `V` can't decode is `Skipped`. The first update after a load re-checks the skipped lines, and if one now decodes, the result is `Staleness::SchemaChanged { at }` and a rebuild. So a changed payload is caught even without a version bump.
@@ -90,6 +90,16 @@ Settled during implementation and review, 2026-12-07:
 - **`targets()`** lists referenced entities in first-appearance order, like `entities()`.
 - **Golden bytes** pin both `.entities` and `.vaet`.
 
+Settled during the AVET implementation (#23), 2026-12-08:
+- **Runtime configuration in the layer.** AVET's opted-in tags are chosen at runtime, not by a type, so the kind hooks that depend on them (`header`, `check_header`, `classify`, and building entries from their stored form) take `&self`: the entries carry the configuration, and `emptied()` carries it over to a rebuild. `Sidecar::build`, `load` and `open_or_build` take the empty entries to use. EAVT and VAET pass their `Default`; their behaviour and bytes are unchanged.
+- **The canonical encoding (decision 6), refined.** It is computed from the raw text of the attribute by a hand-written parser (`src/index/canon.rs`), never through `serde_json::Value`. Numbers are not written with `Number`'s display: an integer token (no `.`, `e` or `E`) keeps its exact digits, also beyond 64 bits (`Number` would hold those as `f64`), and `-0` becomes `0`; any other number is the nearest `f64` written with Rust's `Display`, which never uses an exponent, and every zero is `0`. So `1.0`, `1e0` and `1` are one value, `-0.0` equals `0`, and a number beyond `f64`'s range has no canonical form, also an integer (serde_json does not read it either). Strings are decoded and re-encoded by serde_json. An object with the same key twice has no canonical form, so such a line is skipped rather than given an arbitrary identity. A missing `v` is the same value as `"v":null`, as for `UnknownAttribute`. Keys of the attribute besides `t` and `v` are ignored, as serde's adjacently tagged enums ignore them (an `OpenFact` reader reads such an attribute as known), with their values only checked to be JSON as serde's `IgnoredAny` reads it; `t` or `v` twice is an error. The encoding can thus also be coarser than `V`'s `Eq` (a `serde_json::Value` payload tells `1` from `1.0`), which is documented with the finer case.
+- **The encoding is a persisted contract.** `canon::CANON_VERSION` (1) names it and is written as the `canon_version` header field; it is bumped on any change to the encoding. The `canon` probe is only a safety net for a change that forgot the bump.
+- **AVET's fingerprint fields** are `tags` (sorted, deduplicated), `canon_version` and `canon`, the canonical form of fixed samples: floats, zeros, an exponent, an integer beyond 64 bits, a string with escapes and non-ASCII, and an object with unsorted keys.
+- **What AVET classifies.** As for VAET: the tag is peeked first, and an opted-in line's entity, attribute (raw), timestamp and operation are decoded and the provenance is not. If the tag peek fails, a pair `[tag, v]` is classified by its tag exactly like an object (so an opted-in pair that fails to decode is skipped, unlike VAET, where it is irrelevant), an object with `t` twice is skipped whatever its tags (they cannot be told, so they may be opted in), and anything else without a string `t` is irrelevant. The skipped re-check gives the neutral `SchemaChanged`, not `EntityTypeChanged`: besides a wider entity type, a build that reads more of a line (a relaxed encoding, a newer chrono or `Operation`) can make a skipped line classify.
+- **Where AVET and an `OpenFact` reader differ** on the lines they accept: the reader's unknown path requires an object with no keys besides `t` and `v`, while AVET takes extra keys and the sequence form for unknown tags too; and serde buffers a `v` written before `t` without 128-bit integers, so the reader reads such a `u128` payload as unknown with the nearest `f64`, where AVET keeps the digits. A property test compares `holders` with a `LiveSet` fold of an `OpenFact` reader on the lines the reader accepts.
+- **AVET entries** are `tag → value → [holder]`, each in first-appearance order, as for VAET. A Retract with no Assert before it is recorded as a dead holder, as VAET does. The value is stored as the canonical JSON itself, and loading checks that it is canonical.
+- **AVET lookups** take the payload (`holders(tag, &value)`, `history`) or a whole attribute (`holders_of(&attr)`, `history_of`). A tag that is not opted in is `IndexError::NotIndexed`, so "not indexed" is never confused with "no holders", and a value without a canonical JSON form is `IndexError::InvalidValue { reason }`, with a public `#[non_exhaustive]` `InvalidValueReason`. serde_json writes a non-finite float as `null`, so looking one up looks up `null`. A positioned read like `read_referrers` is left out: read the holders' lines through the entity index.
+
 ## Why
 MDMA asks for lookups that a full scan answers too slowly:
 - who refers to a track (setlists, recordings, folding's competing claims);
@@ -115,7 +125,7 @@ Datomic answers these with four covering indexes over its log. A single append-o
 
 **Negative**
 - Every index is held in memory and rewritten whole on save. That doesn't suit very large stores.
-- AVET and AEVT liveness can over-approximate when serde conflates values.
+- AVET and AEVT liveness can over- or under-approximate when serde and the canonical encoding disagree on what is one value.
 - VAET needs `V` decoded for ref lines, and refs in unknown attributes are invisible until an upgrade.
 - An in-place edit outside the 4 KiB anchor window is still undetected (inherited from ADR-003).
 
@@ -123,9 +133,10 @@ Datomic answers these with four covering indexes over its log. A single append-o
 - A single-scan driver for several indexes.
 - A cold `read_folded` over VAET and EAVT (ADR-005), with its own laws.
 - `read_subtree` using VAET's `owner` to remove its blind spot.
-- `Attr<V>` decodes through `serde_json::Value`, so wide integers in values are lost outside the indexes too (a separate fix).
+- ~~`Attr<V>` decodes through `serde_json::Value`, so wide integers in values are lost outside the indexes too (a separate fix).~~ Fixed in 0.5.1.
 - Rolling an index back to `first_change` after a prune.
 - A typed range order for AVET.
+- AVET memory: a value with a single holder (unique-valued attributes such as content hashes) still pays for a per-value holder map; a leaner per-value layout could help large stores.
 - `retract_entity` (ADR-002).
 
 ## References

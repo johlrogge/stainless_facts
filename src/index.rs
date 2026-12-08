@@ -61,6 +61,20 @@
 //! [`RefSchema::SCHEMA_VERSION`](crate::RefSchema::SCHEMA_VERSION), so a
 //! sidecar written for another schema is rebuilt.
 //!
+//! # Value index
+//!
+//! A [`ValueIndex`] (Datomic's AVET, for the attributes you opt in by tag)
+//! answers "which entity has this value?" from memory: for each opted-in
+//! attribute and each of its values it lists the entities holding it, with
+//! liveness and the positions of their lines. It never decodes values with
+//! your value type: a value is identified by a canonical JSON encoding of
+//! the attribute's `v`, so unknown attributes are indexed too and integers
+//! wider than 64 bits stay exact. It is built, updated, checked and saved
+//! like the entity index, in its own sidecar (`<stream>.avet`), and also
+//! records the opted-in tags and the version of the canonical encoding
+//! (with a probe of it), so a sidecar for other tags or another encoding is
+//! rebuilt.
+//!
 //! # Subtrees
 //!
 //! [`read_subtree`] reads an entity and everything it owns through
@@ -73,12 +87,15 @@
 //! The index does blocking file I/O. From async code, call it inside
 //! `tokio::task::spawn_blocking`.
 
+mod canon;
 mod entities;
 mod reverse;
 mod sidecar;
+mod value;
 
 pub use entities::{read_subtree, EntityIndex, Subtree};
 pub use reverse::{Referrer, ReverseIndex};
+pub use value::{Holder, ValueIndex};
 
 use crate::StreamPosition;
 use std::io;
@@ -108,7 +125,8 @@ pub enum Staleness {
         end: StreamPosition,
     },
     /// A line recorded as skipped now decodes with the index's entity type,
-    /// so the entity type changed since the index was built.
+    /// so the entity type changed since the index was built. Reported by
+    /// an [`EntityIndex`], which decodes nothing but the entity.
     #[non_exhaustive]
     EntityTypeChanged {
         /// The first skipped line that now decodes.
@@ -131,15 +149,19 @@ pub enum Staleness {
         /// The line that changed.
         at: StreamPosition,
     },
-    /// A line a [`ReverseIndex`] recorded as skipped is no longer skipped
-    /// (for example, a ref attribute's payload that did not decode now
-    /// does), so the value type, or the entity type, changed since the
-    /// index was built.
+    /// A line a [`ReverseIndex`] or a [`ValueIndex`] recorded as skipped is
+    /// no longer skipped, so what the index decodes changed since it was
+    /// built. For a `ReverseIndex`, for example, a ref attribute's payload
+    /// that did not decode now does: the value type, or the entity type,
+    /// changed. For a `ValueIndex`, the entity type may have changed, or
+    /// how this build reads a line's timestamp, operation or value (a
+    /// newer crate or dependency that accepts more).
     ///
-    /// It also fires when the line now decodes to a value that is not a
-    /// ref, so that it is irrelevant rather than indexed. The rebuild then
-    /// changes only the skipped lines, so it costs one rebuild that a finer
-    /// check could have avoided, but never gives a wrong answer.
+    /// It also fires when the line is now irrelevant rather than indexed
+    /// (for a `ReverseIndex`, it decodes to a value that is not a ref). The
+    /// rebuild then changes only the skipped lines, so it costs one rebuild
+    /// that a finer check could have avoided, but never gives a wrong
+    /// answer.
     #[non_exhaustive]
     SchemaChanged {
         /// The first skipped line that now classifies.
@@ -228,8 +250,8 @@ impl Update {
     }
 }
 
-/// An error from building, updating or reading through an
-/// [`EntityIndex`] or a [`ReverseIndex`].
+/// An error from building, updating, reading or querying an
+/// [`EntityIndex`], a [`ReverseIndex`] or a [`ValueIndex`].
 ///
 /// New variants, and new fields in a struct variant, may be added in minor
 /// releases, so a `match` needs a wildcard arm and struct variant patterns
@@ -261,7 +283,9 @@ pub enum IndexError {
     /// A header field of the index file, other than the entity type
     /// ([`EntityTypeMismatch`](Self::EntityTypeMismatch)), does not match
     /// this reader: for a [`ReverseIndex`], the `value_type`, `ref_tags` or
-    /// `schema_version`. `found` and `expected` are the field's values as
+    /// `schema_version`, and for a [`ValueIndex`], the `tags`, the
+    /// `canon_version` or the `canon` probe. `found` and `expected` are the
+    /// field's values as
     /// JSON, except that a string where a string is expected is given as
     /// it is, without quotes.
     #[error("Index header field {field} is {found}, expected {expected}")]
@@ -287,6 +311,73 @@ pub enum IndexError {
     /// The index no longer describes the stream; see [`Staleness`].
     #[error("Index is stale: {0}")]
     Stale(Staleness),
+
+    /// A [`ValueIndex`] was asked about an attribute whose tag it was not
+    /// built for, so it cannot answer (rather than answering "none").
+    #[error("Tag {tag} is not indexed")]
+    #[non_exhaustive]
+    NotIndexed {
+        /// The tag asked about.
+        tag: String,
+    },
+
+    /// A value to look up in a [`ValueIndex`] has no canonical JSON form;
+    /// `reason` says why.
+    #[error("Value cannot be looked up: {reason}")]
+    #[non_exhaustive]
+    InvalidValue {
+        /// Why the value has no canonical form.
+        reason: InvalidValueReason,
+    },
+}
+
+/// Why a value to look up in a [`ValueIndex`] has no canonical JSON form
+/// ([`IndexError::InvalidValue`]).
+///
+/// New variants may be added in minor releases, so a `match` needs a
+/// wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidValueReason {
+    /// The value does not serialize to JSON with serde_json (for example a
+    /// map whose keys are not strings).
+    NotJson,
+    /// The JSON has an object with the same key twice.
+    DuplicateKey,
+    /// The JSON has a number outside the range of `f64`.
+    OutOfRange,
+    /// The JSON has arrays and objects nested more than 128 deep.
+    TooDeep,
+    /// A whole attribute does not serialize as an object with a string
+    /// `t`, nor as a pair `[tag, v]` with a string tag.
+    NotAnAttribute,
+}
+
+impl std::fmt::Display for InvalidValueReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            InvalidValueReason::NotJson => "it does not serialize to JSON",
+            InvalidValueReason::DuplicateKey => "an object has the same key twice",
+            InvalidValueReason::OutOfRange => "a number is outside the range of f64",
+            InvalidValueReason::TooDeep => "nested more than 128 deep",
+            InvalidValueReason::NotAnAttribute => {
+                "not an attribute: an object with a string `t`, or a pair `[tag, v]` with a string tag"
+            }
+        })
+    }
+}
+
+impl From<canon::CanonError> for InvalidValueReason {
+    fn from(error: canon::CanonError) -> Self {
+        match error {
+            // serde_json writes valid JSON, so this is not expected.
+            canon::CanonError::Invalid => InvalidValueReason::NotJson,
+            canon::CanonError::DuplicateKey => InvalidValueReason::DuplicateKey,
+            canon::CanonError::OutOfRange => InvalidValueReason::OutOfRange,
+            canon::CanonError::TooDeep => InvalidValueReason::TooDeep,
+            canon::CanonError::NotAnAttribute => InvalidValueReason::NotAnAttribute,
+        }
+    }
 }
 
 /// What [`EntityIndex::open_or_build`] did.
@@ -2049,6 +2140,12 @@ mod tests {
     // ------------------------------------------------------------------
 
     mod reverse;
+
+    // ------------------------------------------------------------------
+    // The value index (AVET)
+    // ------------------------------------------------------------------
+
+    mod value;
 
     // ------------------------------------------------------------------
     // read_subtree
