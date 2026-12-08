@@ -80,17 +80,21 @@ where
     type Stored = Vec<(E, Vec<StreamPosition>)>;
     type Line = E;
 
-    fn header() -> EavtHeader {
+    fn emptied(&self) -> Self {
+        Self::default()
+    }
+
+    fn header(&self) -> EavtHeader {
         EavtHeader {
             entity_type: std::any::type_name::<E>(),
         }
     }
 
-    fn check_header(header: &Map<String, JsonValue>) -> Result<(), IndexError> {
+    fn check_header(&self, header: &Map<String, JsonValue>) -> Result<(), IndexError> {
         check_entity_type::<E>(header)
     }
 
-    fn from_stored(entries: Self::Stored) -> Result<Self, IndexError> {
+    fn restored(&self, entries: Self::Stored) -> Result<Self, IndexError> {
         let mut slot = HashMap::with_capacity(entries.len());
         for (i, (entity, _)) in entries.iter().enumerate() {
             if slot.insert(entity.clone(), i).is_some() {
@@ -101,7 +105,7 @@ where
     }
 
     /// Indexed under its entity if the entity decodes as `E`, else skipped.
-    fn classify(line: &[u8]) -> Class<E> {
+    fn classify(&self, line: &[u8]) -> Class<E> {
         match peek_entity_bytes::<E>(line) {
             Ok(entity) => Class::Indexed(entity),
             Err(_) => Class::Skipped,
@@ -207,13 +211,13 @@ where
 {
     #[cfg(test)]
     pub(super) fn empty() -> Self {
-        Self(Sidecar::empty())
+        Self(Sidecar::empty(Eavt::default()))
     }
 
     /// Index the whole stream at `stream`. A missing stream is indexed as
     /// empty.
     pub fn build(stream: impl AsRef<Path>) -> Result<Self, IndexError> {
-        Sidecar::build(stream.as_ref()).map(Self)
+        Sidecar::build(stream.as_ref(), Eavt::default()).map(Self)
     }
 
     /// The sidecar path for `stream`: its path with `.entities` appended,
@@ -245,7 +249,7 @@ where
     /// the skipped positions must be strictly ascending, before `end` and
     /// not indexed, and the anchor must cover `min(end, 4096)` bytes.
     pub fn load(sidecar: impl AsRef<Path>) -> Result<Self, IndexError> {
-        Sidecar::load(sidecar.as_ref()).map(Self)
+        Sidecar::load(sidecar.as_ref(), &Eavt::default()).map(Self)
     }
 
     /// Save the index to `sidecar`, replacing it atomically.
@@ -293,7 +297,7 @@ where
     ///
     /// [`IndexError::Io`] if the stream cannot be read.
     pub fn open_or_build(stream: impl AsRef<Path>) -> Result<(Self, Opened), IndexError> {
-        let (index, opened) = Sidecar::open_or_build(stream.as_ref())?;
+        let (index, opened) = Sidecar::open_or_build(stream.as_ref(), Eavt::default())?;
         Ok((Self(index), opened))
     }
 

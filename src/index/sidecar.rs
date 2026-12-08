@@ -76,7 +76,11 @@ pub(crate) enum Class<L> {
 /// One kind of sidecar index. Implemented by the type of the index's
 /// entries, so a [`Sidecar`] holds its entries directly and needs no
 /// bounds of its own.
-pub(crate) trait IndexKind: Default + Serialize + Sized {
+///
+/// The entries may carry the kind's runtime configuration (the value
+/// index's opted-in tags): every hook that depends on it takes `&self`,
+/// and [`emptied`](Self::emptied) carries it over to a fresh index.
+pub(crate) trait IndexKind: Serialize + Sized {
     /// The sidecar's `format` field.
     const FORMAT: &'static str;
     /// The sidecar format version this crate writes and reads.
@@ -86,24 +90,28 @@ pub(crate) trait IndexKind: Default + Serialize + Sized {
 
     /// The kind's own header fields, written after `version` (flattened).
     type Header: Serialize;
-    /// The `entries` field as read, before [`from_stored`](Self::from_stored).
+    /// The `entries` field as read, before [`restored`](Self::restored).
     type Stored: DeserializeOwned;
     /// What [`classify`](Self::classify) extracts from an indexed line.
     type Line;
 
+    /// Empty entries with the same configuration as `self`.
+    fn emptied(&self) -> Self;
+
     /// The header fields this reader writes.
-    fn header() -> Self::Header;
+    fn header(&self) -> Self::Header;
 
     /// Check the kind's header fields of a sidecar whose format and version
     /// already matched.
-    fn check_header(header: &Map<String, JsonValue>) -> Result<(), IndexError>;
+    fn check_header(&self, header: &Map<String, JsonValue>) -> Result<(), IndexError>;
 
-    /// The entries from their stored form, rejecting duplicates.
-    fn from_stored(stored: Self::Stored) -> Result<Self, IndexError>;
+    /// The entries from their stored form, with the configuration of
+    /// `self`, rejecting duplicates.
+    fn restored(&self, stored: Self::Stored) -> Result<Self, IndexError>;
 
     /// Classify one non-blank line. Pure: the scan classifies every line
     /// first and applies them only once the scan succeeded.
-    fn classify(line: &[u8]) -> Class<Self::Line>;
+    fn classify(&self, line: &[u8]) -> Class<Self::Line>;
 
     /// Add the line at `at`, in log order.
     fn apply(&mut self, at: StreamPosition, line: Self::Line);
@@ -261,9 +269,35 @@ pub(crate) fn check_entity_type<E>(header: &Map<String, JsonValue>) -> Result<()
     Ok(())
 }
 
+/// Check that the header field `field` is `expected`. A missing field is
+/// [`IndexError::NotAnIndex`], another value [`IndexError::HeaderMismatch`].
+pub(crate) fn check_field(
+    header: &Map<String, JsonValue>,
+    field: &'static str,
+    expected: JsonValue,
+) -> Result<(), IndexError> {
+    let found = header.get(field).ok_or(IndexError::NotAnIndex)?;
+    if *found == expected {
+        return Ok(());
+    }
+    let text = |value: &JsonValue| match (value, &expected) {
+        (JsonValue::String(s), JsonValue::String(_)) => s.clone(),
+        _ => value.to_string(),
+    };
+    Err(IndexError::HeaderMismatch {
+        field,
+        found: text(found),
+        expected: text(&expected),
+    })
+}
+
 /// Check the sidecar header: a JSON object (`None` if the sidecar is not
-/// one) with `K`'s format, version and kind-specific fields.
-fn check_header<K: IndexKind>(header: Option<&Map<String, JsonValue>>) -> Result<(), IndexError> {
+/// one) with `K`'s format, version and kind-specific fields, as `kind`
+/// expects them.
+fn check_header<K: IndexKind>(
+    kind: &K,
+    header: Option<&Map<String, JsonValue>>,
+) -> Result<(), IndexError> {
     let header = header.ok_or(IndexError::NotAnIndex)?;
     if header.get("format").and_then(JsonValue::as_str) != Some(K::FORMAT) {
         return Err(IndexError::NotAnIndex);
@@ -278,7 +312,7 @@ fn check_header<K: IndexKind>(header: Option<&Map<String, JsonValue>>) -> Result
             expected: K::VERSION,
         });
     }
-    K::check_header(header)
+    kind.check_header(header)
 }
 
 /// Open `path`, treating a missing file as an empty stream (`None`).
@@ -320,9 +354,10 @@ pub(crate) fn read_verified<T>(
 }
 
 impl<K: IndexKind> Sidecar<K> {
-    pub(super) fn empty() -> Self {
+    /// An index of nothing, with `entries`, which must be empty.
+    pub(super) fn empty(entries: K) -> Self {
         Self {
-            entries: K::default(),
+            entries,
             end: StreamPosition::START,
             anchor: Anchor::EMPTY,
             indexed: 0,
@@ -331,9 +366,10 @@ impl<K: IndexKind> Sidecar<K> {
         }
     }
 
-    /// Index the whole stream at `stream`; a missing stream is empty.
-    pub(super) fn build(stream: &Path) -> Result<Self, IndexError> {
-        let mut index = Self::empty();
+    /// Index the whole stream at `stream` into `entries`, which must be
+    /// empty; a missing stream is empty.
+    pub(super) fn build(stream: &Path, entries: K) -> Result<Self, IndexError> {
+        let mut index = Self::empty(entries);
         let _ = index.update(stream)?;
         Ok(index)
     }
@@ -345,16 +381,17 @@ impl<K: IndexKind> Sidecar<K> {
         PathBuf::from(path)
     }
 
-    /// Load a sidecar: header, then fields, then the kind's entries
-    /// (duplicates), then consistency.
-    pub(super) fn load(sidecar: &Path) -> Result<Self, IndexError> {
+    /// Load a sidecar as `kind` (empty entries with the expected
+    /// configuration) expects it: header, then fields, then the kind's
+    /// entries (duplicates), then consistency.
+    pub(super) fn load(sidecar: &Path, kind: &K) -> Result<Self, IndexError> {
         let bytes = fs::read(sidecar)?;
         // The whole sidecar is parsed here, so invalid JSON fails first.
         let HeaderFields(header) = serde_json::from_slice(&bytes)?;
-        check_header::<K>(header.as_ref())?;
+        check_header(kind, header.as_ref())?;
         let stored: SidecarIn<K::Stored> = serde_json::from_slice(&bytes)?;
         let index = Self {
-            entries: K::from_stored(stored.entries)?,
+            entries: kind.restored(stored.entries)?,
             end: stored.end,
             anchor: stored.anchor,
             indexed: stored.indexed,
@@ -402,7 +439,7 @@ impl<K: IndexKind> Sidecar<K> {
         serde_json::to_vec(&SidecarOut {
             format: K::FORMAT,
             version: K::VERSION,
-            header: K::header(),
+            header: self.entries.header(),
             end: self.end,
             anchor: self.anchor,
             indexed: self.indexed,
@@ -411,12 +448,13 @@ impl<K: IndexKind> Sidecar<K> {
         })
     }
 
-    /// Load the sidecar of `stream` and update it, or build if it is
-    /// missing or unusable; save if the index changed and the stream
-    /// exists.
-    pub(super) fn open_or_build(stream: &Path) -> Result<(Self, Opened), IndexError> {
+    /// Load the sidecar of `stream` as `kind` (empty entries with the
+    /// expected configuration) expects it and update it, or build into
+    /// `kind` if it is missing or unusable; save if the index changed and
+    /// the stream exists.
+    pub(super) fn open_or_build(stream: &Path, kind: K) -> Result<(Self, Opened), IndexError> {
         let sidecar = Self::sidecar_path(stream);
-        let (index, loaded) = match Self::load(&sidecar) {
+        let (index, loaded) = match Self::load(&sidecar, &kind) {
             Ok(mut index) => {
                 let update = index.update(stream)?;
                 (index, Ok(update))
@@ -426,7 +464,7 @@ impl<K: IndexKind> Sidecar<K> {
                     IndexError::Io(e) if e.kind() == io::ErrorKind::NotFound => Unusable::Missing,
                     e => Unusable::Unreadable(e),
                 };
-                (Self::build(stream)?, Err(unusable))
+                (Self::build(stream, kind)?, Err(unusable))
             }
         };
         let changed = loaded.as_ref().map_or(true, Update::changed);
@@ -508,7 +546,7 @@ impl<K: IndexKind> Sidecar<K> {
         len: u64,
         reason: Staleness,
     ) -> Result<Update, IndexError> {
-        let mut fresh = Self::empty();
+        let mut fresh = Self::empty(self.entries.emptied());
         let (indexed, skipped) = match file {
             // The start is always a line start, so `None` cannot happen.
             Some(file) => fresh.scan(file, len)?.ok_or(IndexError::Stale(reason))?,
@@ -557,7 +595,7 @@ impl<K: IndexKind> Sidecar<K> {
     fn recheck_skipped(&self, file: &File) -> io::Result<Option<Staleness>> {
         let mut reader = BufReader::new(file);
         let changed = lines_at(&mut reader, &self.skipped, |line| {
-            Ok(!matches!(K::classify(line), Class::Skipped))
+            Ok(!matches!(self.entries.classify(line), Class::Skipped))
         })?;
         Ok(self
             .skipped
@@ -590,7 +628,7 @@ impl<K: IndexKind> Sidecar<K> {
                 break;
             };
             let (start, line) = line?;
-            match K::classify(line) {
+            match self.entries.classify(line) {
                 Class::Irrelevant => {}
                 class => lines.push((StreamPosition::from_offset(start), class)),
             }
