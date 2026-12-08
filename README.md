@@ -40,7 +40,7 @@ By default (`default = []`), stainless-facts provides only the core fact types a
 Enable additional features as needed:
 
 - **`io`**: Enables `FactStore`, `FactStreamReader`/`FactStreamWriter` (and their error types) and synchronous file I/O (adds `fs2`, `parking_lot` and `thiserror` dependencies)
-- **`index`**: Enables `EntityIndex`, `read_subtree` and `ReverseIndex`, rebuildable position indexes by entity and by ref target (implies `io`, not `tokio`)
+- **`index`**: Enables `EntityIndex`, `read_subtree`, `ReverseIndex` and `ValueIndex`, rebuildable position indexes by entity, by ref target and by attribute value (implies `io`, not `tokio`)
 - **`tokio`**: Enables async I/O with tokio (implies `io`)
 
 ```toml
@@ -614,7 +614,7 @@ for parent in touched_parents(&touched, &mut refs) {
 }
 ```
 
-The full runnable version is the `stainless_facts::refs` module doc. Reading a parent's children cold, without scanning the stream, is `read_subtree` in the entity index (below); general reverse references ("what points at X") are the `ReverseIndex` ([Reverse index](#reverse-index-index-feature)). See [ADR-002](docs/adr/002-sub-entities-component-refs.md) for the decision and the rejected child-side alternative.
+The full runnable version is the `stainless_facts::refs` module doc. Reading a parent's children cold, without scanning the stream, is `read_subtree` in the entity index (below); general reverse references ("what points at X") are the `ReverseIndex` ([Reverse index](#reverse-index-index-feature)), and lookups by value ("which entity has this id") the `ValueIndex` ([Value index](#value-index-index-feature)). See [ADR-002](docs/adr/002-sub-entities-component-refs.md) for the decision and the rejected child-side alternative.
 
 ## Entity index (`index` feature)
 
@@ -625,7 +625,7 @@ The log is the primary index: everything, in time order. The `index` feature add
 | Log (the stream) | everything, in time order | `FactStreamReader` | - |
 | EAVT | the lines of one entity | `EntityIndex` | `<stream>.entities` |
 | VAET | who refers to X ([Reverse index](#reverse-index-index-feature)) | `ReverseIndex` | `<stream>.vaet` |
-| AVET | lookup by attribute and value (planned, #23) | - | - |
+| AVET | which entity has this value, for opted-in attributes ([Value index](#value-index-index-feature)) | `ValueIndex` | `<stream>.avet` |
 | AEVT | all entities with an attribute (planned, #24) | - | - |
 
 See [ADR-006](docs/adr/006-index-family.md) for the family.
@@ -726,6 +726,53 @@ Pruning needs nothing special: a prune rewrites the stream, the check sees it, a
 ```rust
 let (entity, tag): (String, String) = stainless_facts::peek_entity_and_tag(&line)?;
 ```
+
+## Value index (`index` feature)
+
+`ValueIndex` answers "which entity has this value?" without scanning the stream: which track has this ISRC, this content hash, this purchase id. For each attribute you opt in, by tag, and each of its values, it lists the entities holding it, with whether the value is still live on each and the positions of its lines. As in Datomic, where AVET covers only attributes with `:db/index`, you choose the attributes: indexing every value would bloat the sidecar. It is built, updated, checked and saved like the entity index, in `<stream>.avet`.
+
+```rust
+use stainless_facts::index::ValueIndex;
+
+// Load `data.facts.avet` and update it, or build it, for two attributes;
+// saves it if anything changed.
+let (index, opened) = ValueIndex::<Entity>::open_or_build(store.path(), ["Isrc", "ContentHash"])?;
+
+// Which track has this ISRC now? The value is the attribute's payload.
+for holder in index.holders("Isrc", "USRC17607839")? {
+    // holder.entity: &Entity   holder.live: bool   holder.positions: &[StreamPosition]
+}
+
+// Or look up by a whole attribute. Integers wider than 64 bits stay exact.
+let tracks: Vec<&Entity> = index.holders_of(&Value::ContentHash(hash))?.map(|h| h.entity).collect();
+
+// Everyone who ever had it, including retracted values.
+let ever = index.history("Isrc", "USRC17607839")?.count();
+
+// An attribute that is not opted in is an error, not an empty answer.
+assert!(matches!(index.holders("Title", "Song"), Err(IndexError::NotIndexed { .. })));
+```
+
+`holders` lists the live holders (the last line with that entity, tag and value is an Assert, as in ADR-001) and `history` all of them, both in first-appearance order; `holders_of` and `history_of` take a whole attribute that serializes as `{"t": .., "v": ..}`. A value with no canonical form (see below) is `IndexError::InvalidValue`, whose `reason` says why. serde_json writes a non-finite float as `null`, so `holders("Score", &f64::NAN)` looks up `null`. `values(tag)` lists the distinct values of a tag as canonical JSON, and `tags()` the opted-in tags, sorted. `Holder` is `#[non_exhaustive]`: read its fields, and use `..` to destructure. `sidecar_path` gives `<stream>.avet`, `load` takes the tags as `open_or_build` does, and `save`, `update`, `end`, `indexed` and `skipped` work as for `EntityIndex`.
+
+### Values without a value type
+
+The value index is V-blind: it has only the entity type, and never decodes a value with your value type, so it indexes attributes your reader does not know too. It identifies a value by a canonical JSON encoding of the attribute's `v`, computed from the line's raw text:
+
+- whitespace removed, object keys sorted, strings decoded and re-encoded;
+- an integer keeps its exact digits, also beyond 64 bits, so two `u128` ids never collide;
+- any other number is the nearest `f64`, so `1.0` and `1` are one value, and `-0.0` is `0`;
+- a number beyond the range of `f64`, integer or not, has no canonical form, as serde_json does not read it either;
+- a missing `v` (a unit variant, `{"t":"Flag"}`) is the same value as `"v":null`;
+- keys of the attribute besides `t` and `v` are ignored, as serde's adjacently tagged enums ignore them.
+
+For a known attribute this can differ from your value type's `Eq`, in both directions: a field serde ignores makes two values out of one, and a `serde_json::Value` payload tells `1` from `1.0` while the index does not, so the index's live set can be a subset or a superset of a fold's. Values written by one value type are not affected. This is the conflation ADR-004 describes. An `OpenFact` reader also rejects a few lines the index takes: an attribute your value type does not know must have no keys besides `t` and `v`, and a `u128` payload written with `v` before `t` does not decode as your value type (serde buffers it without 128-bit integers), so the reader takes it as unknown with the nearest `f64`.
+
+### What it sees and when it rebuilds
+
+It reads the entity and the attribute's tag of each line (`peek_entity_and_tag`) and skips lines whose tag is not opted in. A line of an opted-in tag is decoded (entity, attribute, timestamp and operation, but not the provenance); one that does not decode, whose attribute has `t` or `v` twice, or whose value has no canonical form (an object with a key twice, a number beyond `f64`, nesting deeper than 128), is listed by `skipped()`. An attribute in serde's sequence form, `["Isrc", "US…"]`, is classified by its tag the same way and indexed like `{"t":"Isrc","v":"US…"}`. An attribute object with `t` twice is skipped whatever the tags, since they may be opted in.
+
+The sidecar records the entity type, the sorted opted-in tags, the version of the canonical encoding (`canon_version`) and, as a safety net, the canonical encoding of a fixed set of sample values (`canon`). A sidecar for other tags, or written by a build that encodes values differently, is not loaded (`IndexError::HeaderMismatch`, or `EntityTypeMismatch` for the entity type) and `open_or_build` rebuilds, so changing the tags you pass rebuilds the index once. Truncated, Replaced and Moved are as for `EntityIndex`, and a skipped line that now classifies (the entity type widened, or this build reads more of a line) rebuilds with `SchemaChanged`. Pruning needs nothing special.
 
 ## Pruning
 

@@ -75,8 +75,8 @@ pub mod index;
 #[cfg(feature = "index")]
 #[cfg_attr(docsrs, doc(cfg(feature = "index")))]
 pub use index::{
-    read_subtree, EntityIndex, IndexError, Opened, Referrer, ReverseIndex, Saved, Staleness,
-    Subtree, Unusable, Update,
+    read_subtree, EntityIndex, Holder, IndexError, InvalidValueReason, Opened, Referrer,
+    ReverseIndex, Saved, Staleness, Subtree, Unusable, Update, ValueIndex,
 };
 
 // Async I/O - only with tokio feature. `AsyncFactStore` reports errors as

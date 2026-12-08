@@ -11,8 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ReverseIndex<E, V>` and `Referrer` (`index` feature): the reverse index (Datomic's VAET, for refs only) answering "who refers to X" without scanning the stream, in the `<stream>.vaet` sidecar (#22, ADR-006, README "Reverse index"). `build`, `load`, `save`, `update`, `open_or_build`, `sidecar_path`, `targets`, `refs_to` (live referrers), `ref_history` (every referrer seen), `owner`, `read_referrers` (every line of every referrer, live or not, in log order), `end`, `indexed` and `skipped`. Plain and component refs are both indexed
 - `peek_entity_and_tag`: decodes only a line's entity and the attribute's `t` tag, for routing by attribute
 - `RefSchema::SCHEMA_VERSION` (default `0`): bump it when a ref attribute's payload changes meaning without its tag or the value type's name changing; the reverse index is rebuilt when it changes
-- `Staleness::SchemaChanged`: a line the reverse index had skipped now decodes with the value type, so the index is rebuilt
+- `Staleness::SchemaChanged`: a line the reverse index or the value index had skipped now classifies (for the reverse index, it decodes with the value type), so the index is rebuilt
 - `IndexError::HeaderMismatch`: a sidecar was written for another value type, other ref tags or another schema version
+- `ValueIndex<E>` and `Holder` (`index` feature): the value index (Datomic's AVET, for the attributes you opt in by tag) answering "which entity has this value" without scanning the stream, in the `<stream>.avet` sidecar (#23, ADR-006, README "Value index"). `build`, `load` and `open_or_build` take the tags; `save`, `update`, `sidecar_path`, `tags`, `values`, `holders` (live holders of a tag and value), `history` (every holder seen), `holders_of` and `history_of` (by a whole attribute), `end`, `indexed` and `skipped`. V-blind: it has no value type, indexes unknown attributes too, and identifies a value by a canonical JSON encoding of its `v` computed from the raw text, so integers wider than 64 bits stay exact; keys of the attribute besides `t` and `v` are ignored, as serde ignores them. The sidecar records the tags, the version of the encoding and a probe of it, so other tags or another encoding rebuild it
+- `IndexError::NotIndexed`: a value index was asked about a tag it was not built for
+- `IndexError::InvalidValue` and `InvalidValueReason`: a value to look up in a value index has no canonical JSON form, and why
 
 ### Changed
 - The `IndexError::NotAnIndex` message is now "Not an index of this kind" (it also covers a sidecar of another index's format)
@@ -21,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The sidecar header is now read on its own and the entries are decoded straight from the file, without going through `serde_json::Value`, so reverse index sidecars whose values contain integers wider than 64 bits load too (the `EntityIndex` case was fixed in 0.5.1)
 
 ### Internal
-- The sidecar machinery (load, save, staleness checks, anchor) is shared by `EntityIndex` and `ReverseIndex`; the `.entities` bytes are pinned by a golden test, so the format is unchanged
+- The sidecar machinery (load, save, staleness checks, anchor) is shared by `EntityIndex`, `ReverseIndex` and `ValueIndex`; the `.entities` bytes are pinned by a golden test, so the format is unchanged, and the new `.vaet` and `.avet` formats are pinned by golden tests too
 
 ## [0.5.1] - 2026-12-08
 

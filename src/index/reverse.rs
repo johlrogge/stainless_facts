@@ -1,7 +1,7 @@
 //! The reverse index (VAET): ref target to the referrers and the positions
 //! of their lines.
 
-use super::sidecar::{check_entity_type, read_verified, Class, IndexKind, Sidecar};
+use super::sidecar::{check_entity_type, check_field, read_verified, Class, IndexKind, Sidecar};
 use super::{IndexError, Opened, Staleness, Update};
 use crate::codec::{peek_entity_and_tag_bytes, peek_entity_bytes};
 use crate::io::ReadError;
@@ -157,28 +157,6 @@ fn ref_tags<E, V: RefSchema<E>>() -> Vec<&'static str> {
     tags
 }
 
-/// Check that the header field `field` is `expected`. A missing field is
-/// [`IndexError::NotAnIndex`], another value [`IndexError::HeaderMismatch`].
-fn check_field(
-    header: &Map<String, JsonValue>,
-    field: &'static str,
-    expected: JsonValue,
-) -> Result<(), IndexError> {
-    let found = header.get(field).ok_or(IndexError::NotAnIndex)?;
-    if *found == expected {
-        return Ok(());
-    }
-    let text = |value: &JsonValue| match (value, &expected) {
-        (JsonValue::String(s), JsonValue::String(_)) => s.clone(),
-        _ => value.to_string(),
-    };
-    Err(IndexError::HeaderMismatch {
-        field,
-        found: text(found),
-        expected: text(&expected),
-    })
-}
-
 impl<E, V> IndexKind for Vaet<E, V>
 where
     E: Serialize + DeserializeOwned + Eq + Hash + Clone,
@@ -193,7 +171,11 @@ where
     type Stored = Vec<(E, Vec<(E, V, bool, Vec<StreamPosition>)>)>;
     type Line = RefLine<E, V>;
 
-    fn header() -> VaetHeader {
+    fn emptied(&self) -> Self {
+        Self::default()
+    }
+
+    fn header(&self) -> VaetHeader {
         VaetHeader {
             entity_type: std::any::type_name::<E>(),
             value_type: std::any::type_name::<V>(),
@@ -205,14 +187,14 @@ where
     /// The entity type as for the entity index
     /// ([`IndexError::EntityTypeMismatch`]), then the value type, the ref
     /// tags and the schema version ([`IndexError::HeaderMismatch`]).
-    fn check_header(header: &Map<String, JsonValue>) -> Result<(), IndexError> {
+    fn check_header(&self, header: &Map<String, JsonValue>) -> Result<(), IndexError> {
         check_entity_type::<E>(header)?;
         check_field(header, "value_type", std::any::type_name::<V>().into())?;
         check_field(header, "ref_tags", ref_tags::<E, V>().into())?;
         check_field(header, "schema_version", V::SCHEMA_VERSION.into())
     }
 
-    fn from_stored(stored: Self::Stored) -> Result<Self, IndexError> {
+    fn restored(&self, stored: Self::Stored) -> Result<Self, IndexError> {
         let mut index = Self::default();
         for (target, referrers) in stored {
             let slot = index.targets.len();
@@ -266,7 +248,7 @@ where
     /// [`RefIndex`](crate::RefIndex)): it is indexed if it decodes to a
     /// ref, and irrelevant otherwise, also if it does not decode, as it is
     /// then not an open fact either.
-    fn classify(line: &[u8]) -> Class<RefLine<E, V>> {
+    fn classify(&self, line: &[u8]) -> Class<RefLine<E, V>> {
         match peek_entity_and_tag_bytes::<E>(line) {
             Ok((_, tag)) if !V::REF_TAGS.iter().any(|&t| t == tag.as_ref()) => Class::Irrelevant,
             Ok(_) => decode_ref_line(line).unwrap_or(Class::Skipped),
@@ -620,7 +602,7 @@ where
     /// Index the whole stream at `stream`. A missing stream is indexed as
     /// empty.
     pub fn build(stream: impl AsRef<Path>) -> Result<Self, IndexError> {
-        Sidecar::build(stream.as_ref()).map(Self)
+        Sidecar::build(stream.as_ref(), Vaet::default()).map(Self)
     }
 
     /// The sidecar path for `stream`: its path with `.vaet` appended, so
@@ -657,7 +639,7 @@ where
     /// before `end` and not indexed, and the anchor must cover
     /// `min(end, 4096)` bytes.
     pub fn load(sidecar: impl AsRef<Path>) -> Result<Self, IndexError> {
-        Sidecar::load(sidecar.as_ref()).map(Self)
+        Sidecar::load(sidecar.as_ref(), &Vaet::default()).map(Self)
     }
 
     /// Save the index to `sidecar`, replacing it atomically, as
@@ -682,7 +664,7 @@ where
     ///
     /// [`IndexError::Io`] if the stream cannot be read.
     pub fn open_or_build(stream: impl AsRef<Path>) -> Result<(Self, Opened), IndexError> {
-        let (index, opened) = Sidecar::open_or_build(stream.as_ref())?;
+        let (index, opened) = Sidecar::open_or_build(stream.as_ref(), Vaet::default())?;
         Ok((Self(index), opened))
     }
 
