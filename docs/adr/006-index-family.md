@@ -10,7 +10,7 @@ Accepted, 2026-12-07. Proposed 2026-12-07. Decisions 5, 6, 8 and 10 were made by
    | EAVT | `EntityIndex<E>` (ADR-003) | `<stream>.entities` | entity → positions of its lines |
    | VAET | `ReverseIndex<E, V>` (#22) | `<stream>.vaet` | ref target → referrers, refs only |
    | AVET | `ValueIndex<E>` (#23) | `<stream>.avet` | attribute → value → entities, opt-in tags only |
-   | AEVT | `AttributeIndex<E>` (#24) | `<stream>.aevt` | attribute → entities |
+   | AEVT | `AttributeIndex<E>` (#24) | `<stream>.aevt` | attribute → entities, every attribute, with their live values (amended below) |
 
    All of them sit behind the existing `index` feature and add no dependencies. You opt in at runtime, by constructing the index you want.
 
@@ -54,7 +54,7 @@ Accepted, 2026-12-07. Proposed 2026-12-07. Decisions 5, 6, 8 and 10 were made by
    | EAVT | `entity_type` |
    | VAET | `entity_type`, `value_type`, sorted `ref_tags`, `schema_version` |
    | AVET | `entity_type`, sorted opted-in `tags`, `canon_version` and a `canon` probe (the canonical output of fixed samples, a safety net; amended below, as the encoding no longer depends on number features) |
-   | AEVT | `entity_type` |
+   | AEVT | ~~`entity_type`~~ `entity_type`, `canon_version` and the `canon` probe (amended below, as it stores canonical values) |
 
 8. **Schema version (maintainer decision).** `RefSchema` gets `const SCHEMA_VERSION: u32 = 0;`. It is defaulted, so the change is additive. A line whose tag is a ref tag but whose value `V` can't decode is `Skipped`. The first update after a load re-checks the skipped lines, and if one now decodes, the result is `Staleness::SchemaChanged { at }` and a rebuild. So a changed payload is caught even without a version bump.
 
@@ -100,6 +100,14 @@ Settled during the AVET implementation (#23), 2026-12-08:
 - **AVET entries** are `tag → value → [holder]`, each in first-appearance order, as for VAET. A Retract with no Assert before it is recorded as a dead holder, as VAET does. The value is stored as the canonical JSON itself, and loading checks that it is canonical.
 - **AVET lookups** take the payload (`holders(tag, &value)`, `history`) or a whole attribute (`holders_of(&attr)`, `history_of`). A tag that is not opted in is `IndexError::NotIndexed`, so "not indexed" is never confused with "no holders", and a value without a canonical JSON form is `IndexError::InvalidValue { reason }`, with a public `#[non_exhaustive]` `InvalidValueReason`. serde_json writes a non-finite float as `null`, so looking one up looks up `null`. A positioned read like `read_referrers` is left out: read the holders' lines through the entity index.
 
+Settled during the AEVT implementation (#24), 2026-12-08:
+- **AEVT stores the full canonical value of each live value (maintainer decision).** Liveness is per (entity, value) (decision 5), so knowing whether an entity has an attribute now needs the live values, not a flag: entries are `tag → entity → { live values, positions }`. An Assert of a value already live and a Retract of a value that is not live change only the positions. A value that is no longer live is dropped from `live`; its lines stay as positions, so history survives. An entity has the attribute iff `live` is non-empty; an entity whose every line for the tag is a Retract is still listed, with no live value, as VAET and AVET list dead entries. Live values are kept in the log order of the Assert that made each live (the first Assert after its last Retract), so a value retracted and asserted again moves to the end. This is line order, not timestamp order: `LiveSet::iter` sorts by the stamp (timestamp, then sequence) of the first Assert, so a backdated Assert comes earlier there; a unit test pins the difference, and the reader property test (one fixed timestamp) compares the ordered lists.
+- **Fingerprint.** Because it stores canonical values, AEVT's header is `entity_type`, `canon_version` and the `canon` probe, the same fields and check as AVET (shared in `src/index/blind.rs`, with the line decoding; the `.avet` bytes are unchanged). No tag set: every attribute is indexed.
+- **What AEVT classifies.** Every line is decoded as AVET decodes an opted-in line (entity, attribute as raw text, timestamp and operation, not the provenance; object form with extra keys ignored, or the sequence form). There is no irrelevant line: a line that does not decode, including an attribute with no string `t` (which AVET calls irrelevant, as it cannot be opted in), is skipped, and the skipped re-check gives `SchemaChanged`. Where AEVT and an `OpenFact` reader differ is as for AVET; a property test compares the live values of every (tag, entity), unknown attributes included, with a `LiveSet` fold of an `OpenFact` reader on the lines the reader accepts.
+- **Load checks.** Besides the generic ones: each tag listed once and with an entity, no entity twice under a tag (`DuplicateEntity`), live values canonical and listed once per entity, at least as many positions as live values (each needs an Assert), positions non-empty, strictly ascending, before `end` and never under two entries (a line has one tag and one entity).
+- **API.** `tags()` (first-appearance order), `entities_with(tag)` (live holders) and `history(tag)` as `Holding { entity, live, positions }` (`#[non_exhaustive]`, `Copy`, consistent with `Holder` and `Referrer`; `live` means "has the attribute now"), `live_values(tag, &entity)` (canonical JSON, `&str`), `has(tag, &entity)`, and `attributes_of(&entity)`. A tag that never appeared is empty rather than `NotIndexed`, since every tag is indexed. `attributes_of` is kept because it is cheap (one hash lookup per distinct tag, no extra storage) and answers from memory what EAVT can only answer by reading and decoding every line of the entity. Lookups take `&Q` where `E: Borrow<Q>`.
+- **Cost.** Applying a line scans the entity's live values of that tag linearly; an entity with very many live values of one attribute pays for that (see Follow-ups).
+
 ## Why
 MDMA asks for lookups that a full scan answers too slowly:
 - who refers to a track (setlists, recordings, folding's competing claims);
@@ -126,6 +134,7 @@ Datomic answers these with four covering indexes over its log. A single append-o
 **Negative**
 - Every index is held in memory and rewritten whole on save. That doesn't suit very large stores.
 - AVET and AEVT liveness can over- or under-approximate when serde and the canonical encoding disagree on what is one value.
+- AVET and AEVT identify an attribute by its literal tag, so a variant read under several names (serde `alias`, or a `rename` keeping the old name as an alias) is one attribute to a reader but several tags to the index: an Assert under `"ISRC"` and a Retract under `"Isrc"` leave it live under `"ISRC"` in the index, retracted in a fold.
 - VAET needs `V` decoded for ref lines, and refs in unknown attributes are invisible until an upgrade.
 - An in-place edit outside the 4 KiB anchor window is still undetected (inherited from ADR-003).
 
@@ -138,6 +147,9 @@ Datomic answers these with four covering indexes over its log. A single append-o
 - A typed range order for AVET.
 - AVET memory: a value with a single holder (unique-valued attributes such as content hashes) still pays for a per-value holder map; a leaner per-value layout could help large stores.
 - `retract_entity` (ADR-002).
+- AEVT: a per-entity set for the live values if an attribute with very many live values on one entity shows up (applying a line is linear in them now). Live values are held as plain strings and written as raw JSON on save.
+- AEVT and AVET memory: each tag's (AVET: each value's) slot map holds its own clone of the entity, so an entity with many attributes is cloned once per tag; an interned entity id could share them.
+- AVET and AEVT parse each line several times (tag peek, the five-element decode with the attribute as raw text, then the canonical parse of the attribute); a single pass could save time on large scans.
 
 ## References
 - ADR-001, ADR-002 (VAET amendment), ADR-003 (the machinery), ADR-004 (conflation, prune), ADR-005 (folding).

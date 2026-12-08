@@ -1,12 +1,12 @@
 //! The value index (AVET): attribute and value to the entities holding it
 //! and the positions of their lines, for opted-in attributes only.
 
+use super::blind::{decode_line, raw, BlindLine, CanonFields};
 use super::canon::{self, CanonError};
 use super::sidecar::{check_entity_type, check_field, Class, IndexKind, Sidecar};
 use super::{IndexError, InvalidValueReason, Opened, Staleness, Update};
 use crate::codec::peek_entity_and_tag_bytes;
 use crate::{Operation, StreamPosition};
-use chrono::{DateTime, Utc};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -16,28 +16,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-
-/// A line as the value index decodes it: the entity, the attribute as raw
-/// JSON text, the timestamp (decoded only to check it), the line's
-/// provenance (skipped unparsed) and the operation.
-#[derive(Deserialize)]
-struct ValueLineIn<E>(
-    E,
-    Box<RawValue>,
-    #[expect(dead_code, reason = "decoded only to check it")] DateTime<Utc>,
-    IgnoredAny,
-    Operation,
-);
-
-/// What [`Avet::classify`](IndexKind::classify) extracts from a line of an
-/// opted-in attribute.
-pub(crate) struct ValueLine<E> {
-    entity: E,
-    tag: String,
-    /// The canonical JSON of the attribute's `v`.
-    key: String,
-    op: Operation,
-}
 
 /// One holder of a value: an entity, whether the value is live on it
 /// (ADR-001: its last line is an Assert) and the positions of its lines.
@@ -183,8 +161,8 @@ impl<E> Avet<E> {
 pub(crate) struct AvetHeader {
     entity_type: &'static str,
     tags: Vec<String>,
-    canon_version: u64,
-    canon: String,
+    #[serde(flatten)]
+    canon: CanonFields,
 }
 
 /// A line as decoded when the tag peek fails: the entity and the attribute
@@ -197,11 +175,6 @@ struct AttrHead<'a, E>(
     IgnoredAny,
     IgnoredAny,
 );
-
-/// The canonical JSON `key` as a raw JSON value.
-fn raw(key: String) -> Box<RawValue> {
-    RawValue::from_string(key).expect("a canonical value is JSON")
-}
 
 impl<E> IndexKind for Avet<E>
 where
@@ -216,7 +189,7 @@ where
         String,
         Vec<(Box<RawValue>, Vec<(E, bool, Vec<StreamPosition>)>)>,
     )>;
-    type Line = ValueLine<E>;
+    type Line = BlindLine<E>;
 
     fn emptied(&self) -> Self {
         Self::new(self.tags.iter().cloned())
@@ -226,8 +199,7 @@ where
         AvetHeader {
             entity_type: std::any::type_name::<E>(),
             tags: self.tags.clone(),
-            canon_version: canon::CANON_VERSION,
-            canon: canon::probe(),
+            canon: CanonFields::current(),
         }
     }
 
@@ -237,8 +209,7 @@ where
     fn check_header(&self, header: &Map<String, JsonValue>) -> Result<(), IndexError> {
         check_entity_type::<E>(header)?;
         check_field(header, "tags", self.tags.clone().into())?;
-        check_field(header, "canon_version", canon::CANON_VERSION.into())?;
-        check_field(header, "canon", canon::probe().into())
+        CanonFields::check(header)
     }
 
     fn restored(&self, stored: Self::Stored) -> Result<Self, IndexError> {
@@ -311,7 +282,7 @@ where
     /// tag is opted in. An object with `t` twice is skipped, since its tag
     /// cannot be told and so may be opted in. Any other attribute (no
     /// string `t`, not an object or pair) is irrelevant.
-    fn classify(&self, line: &[u8]) -> Class<ValueLine<E>> {
+    fn classify(&self, line: &[u8]) -> Class<BlindLine<E>> {
         let tag: Cow<'_, str> = match peek_entity_and_tag_bytes::<E>(line) {
             Ok((_, tag)) => tag,
             Err(_) => {
@@ -332,11 +303,11 @@ where
         if !self.opted_in(&tag) {
             return Class::Irrelevant;
         }
-        decode_value_line(line).map_or(Class::Skipped, Class::Indexed)
+        decode_line(line).map_or(Class::Skipped, Class::Indexed)
     }
 
-    fn apply(&mut self, at: StreamPosition, line: ValueLine<E>) {
-        let ValueLine {
+    fn apply(&mut self, at: StreamPosition, line: BlindLine<E>) {
+        let BlindLine {
             entity,
             tag,
             key,
@@ -425,20 +396,6 @@ where
     fn rechecked(at: StreamPosition) -> Staleness {
         Staleness::SchemaChanged { at }
     }
-}
-
-/// Decode `line` whole (entity, attribute, timestamp and operation) and
-/// canonicalise the attribute's `v`; `None` if any of it fails.
-fn decode_value_line<E: DeserializeOwned>(line: &[u8]) -> Option<ValueLine<E>> {
-    let ValueLineIn::<E>(entity, attr, _, _, op) =
-        serde_json::from_slice(line.trim_ascii()).ok()?;
-    let (tag, key) = canon::attribute(attr.get()).ok()?;
-    Some(ValueLine {
-        entity,
-        tag,
-        key,
-        op,
-    })
 }
 
 fn invalid(reason: impl Into<InvalidValueReason>) -> IndexError {
@@ -542,6 +499,13 @@ impl<'a, E> Holder<'a, E> {
 /// type, which serializes each value one way, are not affected. For
 /// unknown attributes the identity is ADR-001's, `t` plus the JSON `v`, up
 /// to the same number normalisation.
+///
+/// The identity also includes the literal tag: a variant your value type
+/// reads under several names (serde's `alias`, or a `rename` that kept the
+/// old name as an alias) is one attribute to a reader but one tag per name
+/// to the index. An Assert under `"ISRC"` and a Retract under `"Isrc"`
+/// leave the holder live under `"ISRC"` here while a fold has the value
+/// retracted, and only the tags you opt in by name are indexed at all.
 ///
 /// An [`OpenFact`](crate::OpenFact) reader also rejects some lines the
 /// index takes: an attribute your value type does not know, read as an

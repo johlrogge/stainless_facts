@@ -75,6 +75,17 @@
 //! (with a probe of it), so a sidecar for other tags or another encoding is
 //! rebuilt.
 //!
+//! # Attribute index
+//!
+//! An [`AttributeIndex`] (Datomic's AEVT, for every attribute) answers
+//! "which entities have this attribute?" from memory: for each attribute
+//! it lists the entities seen with it, the values live on each now (by the
+//! same canonical JSON encoding as the value index) and the positions of
+//! their lines. It is V-blind like the value index, needs no list of
+//! attributes, and is built, updated, checked and saved like the entity
+//! index, in its own sidecar (`<stream>.aevt`), which also records the
+//! version of the canonical encoding (with a probe of it).
+//!
 //! # Subtrees
 //!
 //! [`read_subtree`] reads an entity and everything it owns through
@@ -87,12 +98,15 @@
 //! The index does blocking file I/O. From async code, call it inside
 //! `tokio::task::spawn_blocking`.
 
+mod attribute;
+mod blind;
 mod canon;
 mod entities;
 mod reverse;
 mod sidecar;
 mod value;
 
+pub use attribute::{AttributeIndex, Holding};
 pub use entities::{read_subtree, EntityIndex, Subtree};
 pub use reverse::{Referrer, ReverseIndex};
 pub use value::{Holder, ValueIndex};
@@ -149,13 +163,14 @@ pub enum Staleness {
         /// The line that changed.
         at: StreamPosition,
     },
-    /// A line a [`ReverseIndex`] or a [`ValueIndex`] recorded as skipped is
-    /// no longer skipped, so what the index decodes changed since it was
-    /// built. For a `ReverseIndex`, for example, a ref attribute's payload
-    /// that did not decode now does: the value type, or the entity type,
-    /// changed. For a `ValueIndex`, the entity type may have changed, or
-    /// how this build reads a line's timestamp, operation or value (a
-    /// newer crate or dependency that accepts more).
+    /// A line a [`ReverseIndex`], a [`ValueIndex`] or an [`AttributeIndex`]
+    /// recorded as skipped is no longer skipped, so what the index decodes
+    /// changed since it was built. For a `ReverseIndex`, for example, a ref
+    /// attribute's payload that did not decode now does: the value type, or
+    /// the entity type, changed. For a `ValueIndex` or an `AttributeIndex`,
+    /// the entity type may have changed, or how this build reads a line's
+    /// timestamp, operation or value (a newer crate or dependency that
+    /// accepts more).
     ///
     /// It also fires when the line is now irrelevant rather than indexed
     /// (for a `ReverseIndex`, it decodes to a value that is not a ref). The
@@ -251,7 +266,8 @@ impl Update {
 }
 
 /// An error from building, updating, reading or querying an
-/// [`EntityIndex`], a [`ReverseIndex`] or a [`ValueIndex`].
+/// [`EntityIndex`], a [`ReverseIndex`], a [`ValueIndex`] or an
+/// [`AttributeIndex`].
 ///
 /// New variants, and new fields in a struct variant, may be added in minor
 /// releases, so a `match` needs a wildcard arm and struct variant patterns
@@ -283,11 +299,11 @@ pub enum IndexError {
     /// A header field of the index file, other than the entity type
     /// ([`EntityTypeMismatch`](Self::EntityTypeMismatch)), does not match
     /// this reader: for a [`ReverseIndex`], the `value_type`, `ref_tags` or
-    /// `schema_version`, and for a [`ValueIndex`], the `tags`, the
-    /// `canon_version` or the `canon` probe. `found` and `expected` are the
-    /// field's values as
-    /// JSON, except that a string where a string is expected is given as
-    /// it is, without quotes.
+    /// `schema_version`, for a [`ValueIndex`], the `tags`, the
+    /// `canon_version` or the `canon` probe, and for an [`AttributeIndex`],
+    /// the `canon_version` or the `canon` probe. `found` and `expected` are
+    /// the field's values as JSON, except that a string where a string is
+    /// expected is given as it is, without quotes.
     #[error("Index header field {field} is {found}, expected {expected}")]
     #[non_exhaustive]
     HeaderMismatch {
@@ -2146,6 +2162,12 @@ mod tests {
     // ------------------------------------------------------------------
 
     mod value;
+
+    // ------------------------------------------------------------------
+    // The attribute index (AEVT)
+    // ------------------------------------------------------------------
+
+    mod attribute;
 
     // ------------------------------------------------------------------
     // read_subtree

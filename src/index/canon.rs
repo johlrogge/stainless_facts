@@ -1,6 +1,6 @@
 //! The canonical JSON encoding of an attribute's value: the identity the
-//! value index (AVET) gives a value without decoding it (ADR-006,
-//! decision 6).
+//! value index (AVET) and the attribute index (AEVT) give a value without
+//! decoding it (ADR-006, decision 6).
 //!
 //! The encoding is computed from the raw JSON text by a small hand-written
 //! parser and writer, never through [`serde_json::Value`]: a `Value` holds
@@ -33,14 +33,14 @@
 //! The encoding is idempotent: the canonical form of a canonical form is
 //! itself.
 //!
-//! The encoding is persisted in the value index's sidecar, so it is a
-//! contract: [`CANON_VERSION`] names it.
+//! The encoding is persisted in the value and attribute indexes' sidecars,
+//! so it is a contract: [`CANON_VERSION`] names it.
 
 use serde::de::IgnoredAny;
 use std::fmt::{self, Write as _};
 
-/// The version of the canonical encoding, recorded in the value index's
-/// sidecar header: bump on any change to the encoding; the probe is only a
+/// The version of the canonical encoding, recorded in the sidecar headers
+/// of the value index and the attribute index: bump on any change to the encoding; the probe is only a
 /// safety net.
 pub(crate) const CANON_VERSION: u64 = 1;
 
@@ -48,9 +48,9 @@ pub(crate) const CANON_VERSION: u64 = 1;
 /// parse it either.
 const MAX_DEPTH: usize = 128;
 
-/// Sample values whose canonical form the value index records in its
-/// sidecar ([`probe`]), so that a binary that canonicalises differently
-/// rebuilds the index instead of using it: floats, zeros, an exponent, an
+/// Sample values whose canonical form the value index and the attribute
+/// index record in their sidecars ([`probe`]), so that a binary that
+/// canonicalises differently rebuilds the index instead of using it: floats, zeros, an exponent, an
 /// integer wider than 64 bits, a string with escapes and non-ASCII, and an
 /// object whose keys need sorting.
 const PROBE: &str = concat!(
@@ -134,7 +134,7 @@ pub(crate) fn attribute(json: &str) -> Result<(String, String), CanonError> {
 }
 
 /// The canonical form of the fixed sample values [`PROBE`], which the value
-/// index records in its sidecar header.
+/// index and the attribute index record in their sidecar headers.
 pub(crate) fn probe() -> String {
     canonical(PROBE).expect("the probe is valid JSON")
 }
