@@ -1,6 +1,6 @@
 [package]
 name = "stainless-facts"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 authors = ["Joakim Ohlrogge"]
 license = "MIT OR Apache-2.0"
@@ -35,7 +35,9 @@ index = ["io"]
 # Core dependencies (always included)
 serde = { version = "1.0", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
-serde_json = "1.0"
+# `raw_value`: `Attr` decodes from the raw attribute text, so integers wider
+# than 64 bits reach the reader's value type intact.
+serde_json = { version = "1.0", features = ["raw_value"] }
 
 # Sync I/O dependencies (only with io feature)
 thiserror = { version = "1.0", optional = true }

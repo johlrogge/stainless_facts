@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-08
+
+### Fixed
+- Attributes whose payload holds an integer wider than 64 bits (a `u128` or `i128` field above the `u64`/`i64` range) now decode as `Attr::Known` when read as an `OpenFact` (`serde_json::from_str`, `Fact::from_line`, the stream readers, `EntityIndex::read`, `read_subtree`, checkpoints). Before, `Attr` decoded through `serde_json::Value`, which rounds such integers to `f64`, so the reader's value type rejected them and they silently became `Attr::Unknown`; re-serializing wrote the rounded number. `Attr` now decodes from the raw JSON text (serde_json's `raw_value` feature is enabled). An unknown attribute still keeps its `v` as a `serde_json::Value`, so a wide integer inside an unknown attribute stays approximate (unless serde_json's `arbitrary_precision` feature is enabled); this is documented on `Attr` and `UnknownAttribute`
+- `PruneFile` reads each line's value from its raw text for the same reason. Before, two distinct wide-integer values that round to the same `f64` were treated as one unknown value, so a Retract of one could cancel an Assert of the other and the prune dropped live lines. `Pruner::observe_raw` takes a `serde_json::Value` and so still sees rounded integers; this is documented
+- `EntityIndex::load` decodes the sidecar from its bytes. Before, an entity type holding an integer wider than 64 bits (for example a `u128` id) failed to load with `IndexError::Json`, so `open_or_build` rebuilt the index from the whole stream on every open
+- README: the dependency snippets now say `"0.5"` instead of `"0.4"`
+
+### Changed
+- `Attr<V>` now deserializes only through serde_json (as documented). `FoldingCheckpoint` and `FoldingAggregatesCheckpoint` contain `Attr`, so checkpoints saved in another self-describing format (CBOR, MessagePack, ...) no longer load; save them as JSON
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

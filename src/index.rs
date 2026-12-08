@@ -597,7 +597,9 @@ where
         let bytes = fs::read(sidecar)?;
         let json: JsonValue = serde_json::from_slice(&bytes)?;
         check_header(&json, std::any::type_name::<E>())?;
-        let sidecar: SidecarIn<E> = serde_json::from_value(json)?;
+        // Decode from the bytes, not the `Value`: a `Value` rounds integers
+        // wider than 64 bits, which an entity type may hold.
+        let sidecar: SidecarIn<E> = serde_json::from_slice(&bytes)?;
 
         let mut slot = HashMap::with_capacity(sidecar.entries.len());
         for (i, (entity, _)) in sidecar.entries.iter().enumerate() {
@@ -2094,6 +2096,38 @@ mod tests {
             &[&line("b", 1), &line("a", 1), "junk\n", "\n", &line("b", 2)],
         );
         (dir, path)
+    }
+
+    /// An entity holding an integer wider than 64 bits, like the ULID-style
+    /// ids the `refs` documentation suggests.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    enum Big {
+        Position(u128),
+    }
+
+    /// Above `u64::MAX`, so it only decodes as a `u128`.
+    const BIG: u128 = 0x0190_6A3C_0000_0000_0000_0000_0000_0001;
+
+    #[test]
+    fn an_entity_wider_than_64_bits_loads() {
+        assert!(BIG > u128::from(u64::MAX));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("facts.stream");
+        let big = Fact::new(
+            Big::Position(BIG),
+            Song::Plays(1),
+            TS.parse().unwrap(),
+            "alice".to_string(),
+            Operation::Assert,
+        );
+        let big_line = format!("{}\n", big.to_line().unwrap());
+        write_lines(&path, &[&big_line, "junk\n"]);
+        let sidecar = EntityIndex::<Big>::sidecar_path(&path);
+        let index = EntityIndex::<Big>::build(&path).unwrap();
+        assert_eq!(index.positions(&Big::Position(BIG)), &[pos(0)]);
+        index.save(&sidecar).unwrap();
+
+        assert_eq!(EntityIndex::<Big>::load(&sidecar).unwrap(), index);
     }
 
     #[test]

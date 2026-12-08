@@ -14,7 +14,7 @@ use crate::refs::RefSchema;
 use crate::store::DEFAULT_LOCK_TIMEOUT;
 use crate::{Fact, NoRefs, PruneReport, PruneRule, Pruner, RefPolicy, Refs, StreamPosition};
 use serde::de::DeserializeOwned;
-use serde_json::Value as JsonValue;
+use serde_json::value::RawValue;
 use std::fmt;
 use std::fs::File;
 use std::hash::Hash;
@@ -151,7 +151,9 @@ type Approve<E> = Box<dyn FnOnce(&PruneReport<E>) -> bool + Send>;
 ///    fail with [`WriteError::LockTimeout`] while a prune runs.
 /// 2. Check that the open file is still the file at the path (reopening and
 ///    retrying if it was replaced), as the writers do.
-/// 3. Read every line into the pruner with [`Pruner::observe_raw`]: the
+/// 3. Read every line into the pruner as [`Pruner::observe_raw`] does, but
+///    from the line's raw text (so integers wider than 64 bits are not
+///    rounded): the
 ///    value is decoded as an [`OpenFact`](crate::OpenFact) would be, and its
 ///    raw JSON feeds the
 ///    [conflation guard](mod@crate::prune#the-conflation-guard), so an
@@ -527,11 +529,12 @@ where
         LineCursor::open_at(file.try_clone()?, StreamPosition::START).map_err(cursor_error)?;
     while let Some(line) = cursor.next_line_with_start() {
         let (start, bytes) = line?;
-        // The value stays raw JSON so the pruner's conflation guard can
-        // compare it; `observe_raw` derives the `Attr<V>` from it.
+        // The value stays raw JSON text so the pruner's conflation guard can
+        // compare it; `observe_raw_text` derives the `Attr<V>` from the text,
+        // so integers wider than 64 bits are not rounded to `f64` first.
         let at = StreamPosition::from_offset(start);
-        let observed = Fact::<E, JsonValue, S>::decode_bytes(bytes)
-            .and_then(|fact| pruner.observe_raw(at, &fact));
+        let observed = Fact::<E, Box<RawValue>, S>::decode_bytes(bytes)
+            .and_then(|fact| pruner.observe_raw_text(at, &fact));
         if let Err(e) = observed {
             // A line a newer writer wrote, say, may still name its entity:
             // then it stays with that entity, which is kept whole or
@@ -733,6 +736,35 @@ mod tests {
         let c = line(&fact("t2", Val::Bpm(90), 2, Operation::Retract));
         let content = format!("{a}{b}{c}");
         (content, a)
+    }
+
+    #[test]
+    fn wide_integer_values_are_read_as_known_and_kept_distinct() {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(tag = "t", content = "v")]
+        enum Wide {
+            Big(u128),
+        }
+        type WideFact = Fact<String, Wide, String>;
+        let wide = |v: u128, sec: i64, op: Operation| -> String {
+            let at = DateTime::from_timestamp(1_700_000_000 + sec, 0).unwrap();
+            let fact: WideFact = Fact::new("w".to_owned(), Wide::Big(v), at, "me".to_owned(), op);
+            format!("{}\n", fact.to_line().unwrap())
+        };
+        // Two values that are equal once rounded to `f64`: the retract must
+        // not cancel the assert.
+        let kept = wide(u128::MAX, 0, Operation::Assert);
+        let noop = wide(u128::MAX - 1, 1, Operation::Retract);
+        let dir = tempfile::tempdir().unwrap();
+        let path = stream(&dir, &format!("{kept}{noop}"));
+        let keep = |_: &String,
+                    _: &EntityView<'_, Wide, String>,
+                    _: &Context<'_, String, Wide, String>| Verdict::Keep;
+
+        let report = PruneFile::new(&path).run(keep).unwrap();
+
+        assert!(report.plan.unknown_tags.is_empty(), "{report:?}");
+        assert!(read(&path).starts_with(&kept), "{}", read(&path));
     }
 
     #[test]
