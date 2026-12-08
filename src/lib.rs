@@ -94,6 +94,7 @@ pub use io::{read_lines_at_async, AsyncFactStreamReader, AsyncFactStreamWriter};
 use chrono::{DateTime, Utc};
 use serde::de::{DeserializeOwned, Deserializer, Error as _};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -167,6 +168,9 @@ pub struct UnknownAttribute {
     /// The attribute name as a string
     pub t: String,
     /// The value as a generic JSON value. A missing `v` decodes as `null`.
+    ///
+    /// Without serde_json's `arbitrary_precision` feature, an integer wider
+    /// than 64 bits is held as the nearest `f64`.
     #[serde(default)]
     pub v: JsonValue,
 }
@@ -178,8 +182,19 @@ pub struct UnknownAttribute {
 /// evolution): deserialize the stream as [`OpenFact`] instead of [`Fact`] and
 /// fold it with [`aggregate_open_facts_into`].
 ///
-/// JSON-only: deserialization goes via [`serde_json::Value`], so `Attr` is
-/// meant for JSON input and does not support other serde formats.
+/// JSON-only: deserialization reads the attribute as raw JSON text (a
+/// [`RawValue`]), so `Attr` is meant for
+/// `serde_json` input (`from_str`, `from_slice`, `from_reader`, and also
+/// `from_value`) and does not support other serde formats.
+///
+/// `V` decodes from that text, so a payload with an integer wider than 64
+/// bits (a `u128` or `i128` field) decodes as [`Attr::Known`]. Decoding
+/// through [`serde_json::Value`] first (for example with
+/// `serde_json::from_value`) still loses such integers before `Attr` sees
+/// them. An [`UnknownAttribute`] keeps its `v` as a [`serde_json::Value`],
+/// which (without serde_json's `arbitrary_precision` feature) holds an
+/// integer wider than 64 bits as the nearest `f64`; an unknown attribute
+/// with such a `v` is therefore not re-emitted exactly.
 ///
 /// # Classification
 ///
@@ -216,26 +231,41 @@ pub enum Attr<V> {
     Unknown(UnknownAttribute),
 }
 
-impl<'de, V: DeserializeOwned> Deserialize<'de> for Attr<V> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+impl<V: DeserializeOwned> Attr<V> {
+    /// Classify one attribute from its raw JSON text, as described under
+    /// [Classification](Attr#classification).
+    ///
+    /// `V` decodes from the text itself, not from a [`serde_json::Value`],
+    /// so integers wider than 64 bits (`u128`, `i128`) reach it intact.
+    pub(crate) fn from_json_str(raw: &str) -> serde_json::Result<Self> {
         const MALFORMED: &str =
             "attribute must be an object with a string `t`, an optional `v` and no other keys";
 
-        let value = JsonValue::deserialize(deserializer)?;
-        if let Ok(known) = V::deserialize(&value) {
+        if let Ok(known) = serde_json::from_str::<V>(raw) {
             return Ok(Attr::Known(known));
         }
+        let value: JsonValue = serde_json::from_str(raw)?;
         // A derived struct also accepts a sequence (`["X", 1]`), so require an
         // object explicitly, and one with no keys besides `t` and `v`.
         let Some(object) = value.as_object() else {
-            return Err(D::Error::custom(MALFORMED));
+            return Err(serde_json::Error::custom(MALFORMED));
         };
         if object.keys().any(|key| key != "t" && key != "v") {
-            return Err(D::Error::custom(MALFORMED));
+            return Err(serde_json::Error::custom(MALFORMED));
         }
         UnknownAttribute::deserialize(value)
             .map(Attr::Unknown)
-            .map_err(|_| D::Error::custom(MALFORMED))
+            .map_err(|_| serde_json::Error::custom(MALFORMED))
+    }
+}
+
+impl<'de, V: DeserializeOwned> Deserialize<'de> for Attr<V> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // The raw text, not a `serde_json::Value`: a `Value` holds an integer
+        // wider than 64 bits as an `f64`, so a `u128` payload would no longer
+        // decode as `V`.
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Attr::from_json_str(raw.get()).map_err(D::Error::custom)
     }
 }
 
@@ -1725,6 +1755,81 @@ mod tests {
             let fact = Fact::new("e", 1u8, ts, "s", Operation::Retract);
 
             assert_eq!(fact.into_parts(), ("e", 1u8, ts, "s", Operation::Retract));
+        }
+
+        /// A schema whose payloads are wider than 64 bits.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(tag = "t", content = "v")]
+        enum Wide {
+            Big(u128),
+            Neg(i128),
+        }
+
+        type WideOpen = OpenFact<String, Wide, String>;
+
+        fn wide_line(attr: &str) -> String {
+            format!(r#"["a",{attr},"2024-01-01T00:00:00Z","v1","Assert"]"#)
+        }
+
+        #[rstest]
+        #[case::u128_max(Wide::Big(u128::MAX), format!(r#"{{"t":"Big","v":{}}}"#, u128::MAX))]
+        #[case::just_above_u64(
+            Wide::Big(u128::from(u64::MAX) + 1),
+            format!(r#"{{"t":"Big","v":{}}}"#, u128::from(u64::MAX) + 1)
+        )]
+        #[case::i128_min(Wide::Neg(i128::MIN), format!(r#"{{"t":"Neg","v":{}}}"#, i128::MIN))]
+        fn wide_integer_payload_decodes_as_known_and_round_trips(
+            #[case] expected: Wide,
+            #[case] attr: String,
+        ) {
+            // A bare attribute.
+            let decoded: Attr<Wide> = serde_json::from_str(&attr).unwrap();
+            assert_eq!(decoded, Attr::Known(expected.clone()));
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), attr);
+
+            // A whole line, through `serde_json` and the line codec.
+            let original = wide_line(&attr);
+            let fact: WideOpen = serde_json::from_str(&original).unwrap();
+            assert_eq!(fact.value(), &Attr::Known(expected.clone()));
+            assert_eq!(serde_json::to_string(&fact).unwrap(), original);
+
+            let fact = WideOpen::from_line(&original).unwrap();
+            assert_eq!(fact.value(), &Attr::Known(expected));
+            assert_eq!(fact.to_line().unwrap(), original);
+        }
+
+        #[test]
+        fn attr_still_decodes_from_a_json_value() {
+            // `serde_json::Value` cannot hold the wide integer, but small
+            // payloads still decode through `from_value`, as before.
+            let attr: Attr<Wide> = serde_json::from_value(json!({"t": "Big", "v": 7})).unwrap();
+            assert_eq!(attr, Attr::Known(Wide::Big(7)));
+
+            let attr: Attr<Wide> = serde_json::from_value(json!({"t": "Huge", "v": 7})).unwrap();
+            assert_eq!(
+                attr,
+                Attr::Unknown(UnknownAttribute {
+                    t: "Huge".to_owned(),
+                    v: json!(7)
+                })
+            );
+        }
+
+        #[test]
+        fn unknown_attribute_with_a_wide_integer_keeps_t_and_approximates_v() {
+            // `UnknownAttribute::v` is a `serde_json::Value`, which (without
+            // serde_json's `arbitrary_precision` feature) holds an integer
+            // wider than 64 bits as the nearest `f64`. The attribute is still
+            // read as unknown, not rejected, but `v` is approximate.
+            let original = wide_line(&format!(r#"{{"t":"Huge","v":{}}}"#, u128::MAX));
+
+            let fact: WideOpen = serde_json::from_str(&original).unwrap();
+
+            let Attr::Unknown(unknown) = fact.value() else {
+                panic!("expected an unknown attribute, got {:?}", fact.value());
+            };
+            assert_eq!(unknown.t, "Huge");
+            assert_eq!(unknown.v.as_f64(), Some(u128::MAX as f64));
         }
     }
 

@@ -196,6 +196,7 @@ use crate::{Attr, Fact, OpenFact, Operation};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -904,6 +905,11 @@ where
     /// raw JSON of values the schema treats as equal. This is what
     /// `PruneFile` (`io` feature) uses.
     ///
+    /// A [`JsonValue`] holds an integer wider than 64 bits as an `f64`, so
+    /// a `u128` or `i128` payload is already approximate here and does not
+    /// decode as `V`. `PruneFile` reads the raw line text instead, so it is
+    /// not affected.
+    ///
     /// # Errors
     ///
     /// The value does not decode as an [`Attr`] (see its
@@ -914,6 +920,25 @@ where
     {
         let attr = Attr::<V>::deserialize(fact.value())?;
         self.observe_attr(at, fact, &attr, Some(fact.value()));
+        Ok(())
+    }
+
+    /// [`observe_raw`](Self::observe_raw) on a fact whose value is still
+    /// raw JSON text. `V` decodes from the text, so integers wider than 64
+    /// bits reach it intact (a [`JsonValue`] would hold them as `f64`).
+    #[cfg_attr(not(feature = "io"), allow(dead_code))]
+    pub(crate) fn observe_raw_text(
+        &mut self,
+        at: K,
+        fact: &Fact<E, Box<RawValue>, S>,
+    ) -> serde_json::Result<()>
+    where
+        V: DeserializeOwned,
+    {
+        let raw = fact.value().get();
+        let json: JsonValue = serde_json::from_str(raw)?;
+        let attr = Attr::<V>::from_json_str(raw)?;
+        self.observe_attr(at, fact, &attr, Some(&json));
         Ok(())
     }
 
