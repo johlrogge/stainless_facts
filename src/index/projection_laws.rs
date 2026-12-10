@@ -6,8 +6,13 @@
 //! results. A violation almost always means the projection breaks its
 //! [side of the contract](Checkpointable#your-side-of-the-contract): it
 //! depends on something besides the facts and their order, or it does not
-//! resume to what it serialized, or it does not serialize
-//! deterministically.
+//! resume to what its
+//! [`serialize_checkpoint`](Checkpointable::serialize_checkpoint) wrote, or
+//! that does not write deterministically.
+//!
+//! States are compared as `serialize_checkpoint` writes them, so what it
+//! leaves out (such as the touched set of a [`Folding`](crate::Folding))
+//! is never compared: two projections that differ only there pass.
 //!
 //! It needs no test framework: call it from a unit test with streams you
 //! write by hand, or from a property test with generated ones. Include
@@ -62,7 +67,7 @@
 //! check_laws::<Aggregates<u64, Titles>, u64, Track, String>(stream, id).unwrap();
 //! ```
 
-use super::projection::{Checkpointable, Checkpointed};
+use super::projection::{AsCheckpoint, Checkpointable, Checkpointed};
 use super::{IndexError, Opened, Saved, Staleness, Unusable, Update};
 use crate::io::{FactStreamReader, ReadError};
 use crate::{Attr, SchemaVersion, StreamPosition};
@@ -165,16 +170,21 @@ impl Drop for Scratch {
     }
 }
 
-/// The projection's state, serialized: what the laws compare.
+/// The projection's state, as saved: what the laws compare.
 fn state<P, E, V, S>(checkpointed: &Checkpointed<P, E, V, S>) -> String
 where
     P: Checkpointable<E, V, S>,
 {
-    serialized(checkpointed.get())
+    saved(checkpointed.get())
 }
 
-fn serialized<P: serde::Serialize>(projection: &P) -> String {
-    serde_json::to_string(projection).expect("the projection serializes")
+/// `projection` as its [`Checkpointable::serialize_checkpoint`] writes it.
+fn saved<P, E, V, S>(projection: &P) -> String
+where
+    P: Checkpointable<E, V, S>,
+{
+    serde_json::to_string(&AsCheckpoint::<P, E, V, S>::new(projection))
+        .expect("the projection serializes")
 }
 
 fn ok<T>(result: Result<T, IndexError>, what: &str) -> T {
@@ -232,7 +242,8 @@ fn differs(expected: &(String, String), found: &(String, String)) -> Option<Stri
 ///   one recorded for another projection version or projection type, are
 ///   rebuilt to the cold build.
 ///
-/// States are compared as serialized by `P`'s `Serialize`, with the end,
+/// States are compared as [`Checkpointable::serialize_checkpoint`] writes
+/// them (what it leaves out is never compared), with the end,
 /// the number of facts observed and the skipped lines. Law 5 (snapshot)
 /// is a property of [`Checkpointed`], not of the projection, and is not
 /// checked here.
@@ -297,7 +308,7 @@ where
             Err(e) => panic!("reading the stream failed: {e}"),
         }
     }
-    let folded = serialized(&folded);
+    let folded = saved::<P, E, V, S>(&folded);
     if folded != expected.0 {
         return Err(violation(
             Law::Reader,

@@ -34,8 +34,10 @@ use std::path::{Path, PathBuf};
 /// A checkpointable fold (a *projection*) sees every fact an
 /// [`OpenFact<E, V, S>`] reader accepts, in log order, through
 /// [`observe`](Self::observe). It starts from [`origin`](Self::origin),
-/// serializes as its [`Checkpoint`](Self::Checkpoint) (the state
-/// `Checkpointed` saves), and comes back with [`resume`](Self::resume).
+/// is saved by [`serialize_checkpoint`](Self::serialize_checkpoint) (by
+/// default its `Serialize`), is read back as its
+/// [`Checkpoint`](Self::Checkpoint), and comes back with
+/// [`resume`](Self::resume).
 /// `Checkpointed` decides when to start over, resume or replay: you write
 /// the fold only.
 ///
@@ -78,8 +80,8 @@ use std::path::{Path, PathBuf};
 /// - [`observe`](Self::observe) is deterministic and depends only on the
 ///   facts and their order: no wall clock, no randomness, no `HashMap`
 ///   iteration order leaking into the state;
-/// - `resume(deserialize(serialize(p)), config)` behaves like `p`: it
-///   observes the next facts exactly as `p` would. Mind values of `V` or
+/// - `resume(deserialize(serialize_checkpoint(p)), config)` behaves like
+///   `p`: it observes the next facts exactly as `p` would. Mind values of `V` or
 ///   [`Attr<V>`] kept in the state: an unknown attribute whose `v` had a
 ///   duplicate key serializes like the known value without it, so an
 ///   `Attr<V>` does not always read back as itself. Keep whether a value
@@ -95,9 +97,9 @@ use std::path::{Path, PathBuf};
 ///
 /// [`projection_laws`](super::projection_laws) checks the laws for your
 /// projection over a stream you give it; use it in your tests. It
-/// compares serialized states, so it also needs the serialization to be
-/// deterministic: serialize maps in a fixed order (sorted, or as a list
-/// in an order the facts decide).
+/// compares states as `serialize_checkpoint` writes them, so it also needs
+/// that to be deterministic: serialize maps in a fixed order (sorted, or
+/// as a list in an order the facts decide).
 ///
 /// # Schema evolution
 ///
@@ -178,8 +180,9 @@ use std::path::{Path, PathBuf};
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub trait Checkpointable<E, V, S>: Serialize + Sized {
-    /// What `Self` serializes as: the saved state, read back for
-    /// [`resume`](Self::resume). Often `Self`.
+    /// What [`serialize_checkpoint`](Self::serialize_checkpoint) writes
+    /// (by default, what `Self` serializes as): the saved state, read back
+    /// for [`resume`](Self::resume). Often `Self`.
     type Checkpoint: DeserializeOwned;
 
     /// The runtime configuration the fold needs, such as a
@@ -215,13 +218,50 @@ pub trait Checkpointable<E, V, S>: Serialize + Sized {
     /// The projection of an empty stream.
     fn origin(config: Self::Config) -> Self;
 
-    /// The projection a checkpoint describes, as serialized from a
+    /// The projection a checkpoint describes, as written by
+    /// [`serialize_checkpoint`](Self::serialize_checkpoint) for a
     /// projection with the same configuration.
     fn resume(checkpoint: Self::Checkpoint, config: Self::Config) -> Self;
 
     /// Observe one fact, in log order. The fact is yours: keep its parts
     /// without cloning them.
     fn observe(&mut self, fact: OpenFact<E, V, S>);
+
+    /// Write the state a checkpoint saves, read back as a
+    /// [`Checkpoint`](Self::Checkpoint): by default, `Self` as it
+    /// serializes. Override it to save less than `Self`'s own `Serialize`
+    /// writes, such as nothing of what [`resume`](Self::resume) would
+    /// discard anyway. Write the same bytes for the same state. What it
+    /// leaves out is neither saved nor compared by
+    /// [`check_laws`](super::projection_laws::check_laws).
+    ///
+    /// # Errors
+    ///
+    /// What `serializer` fails with.
+    fn serialize_checkpoint<Ser: Serializer>(
+        &self,
+        serializer: Ser,
+    ) -> Result<Ser::Ok, Ser::Error> {
+        self.serialize(serializer)
+    }
+}
+
+/// `P` as its [`Checkpointable::serialize_checkpoint`] writes it.
+pub(crate) struct AsCheckpoint<'a, P, E, V, S>(&'a P, PhantomData<Types<E, V, S>>);
+
+impl<'a, P, E, V, S> AsCheckpoint<'a, P, E, V, S> {
+    pub(crate) fn new(projection: &'a P) -> Self {
+        Self(projection, PhantomData)
+    }
+}
+
+impl<P, E, V, S> Serialize for AsCheckpoint<'_, P, E, V, S>
+where
+    P: Checkpointable<E, V, S>,
+{
+    fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        self.0.serialize_checkpoint(serializer)
+    }
 }
 
 /// Check that `name` can name a checkpoint file: non-empty, at most 255
@@ -298,7 +338,7 @@ impl CheckpointId {
 /// (for a rebuild), and the positions of the lines read as unknown
 /// attributes and as known values under another tag than their own.
 /// Stored as `{"unknown": [position, ..], "retagged": [position, ..],
-/// "state": <P>}`.
+/// "state": <P, as its `serialize_checkpoint` writes it>}`.
 pub(crate) struct ProjKind<P, E, V, S>
 where
     P: Checkpointable<E, V, S>,
@@ -352,12 +392,12 @@ where
         struct Out<'a, T> {
             unknown: &'a [StreamPosition],
             retagged: &'a [StreamPosition],
-            state: &'a T,
+            state: T,
         }
         Out {
             unknown: &self.unknown,
             retagged: &self.retagged,
-            state: &self.projection,
+            state: AsCheckpoint::<P, E, V, S>::new(&self.projection),
         }
         .serialize(serializer)
     }
@@ -780,20 +820,26 @@ where
     /// would no longer agree with the stream, and would be saved as if it
     /// did.
     ///
-    /// The ready-made projections keep their touched sets differently:
+    /// # Touched sets
     ///
-    /// - [`Aggregates`] does not save it: after
-    ///   [`open_or_build`](Self::open_or_build) or a [`load`](Self::load)
-    ///   it holds the entities the update since changed, and
-    ///   [`Aggregates::take_touched`] drains it.
-    /// - [`Folding`] saves it in its checkpoint: what
-    ///   [`Folding::take_touched`] has not drained yet is still there after
-    ///   a save and a load. Drain it, then [`save`](Self::save), so the
-    ///   next open does not report the same entities again (a save from
-    ///   `open_or_build` happens before you can drain).
-    /// - [`FoldingAggregates`] reports none through `Checkpointed`: the
-    ///   touched set of each fact is dropped. Treat every entity as
-    ///   changed after an update that read lines.
+    /// The ready-made projections ([`Aggregates`], [`Folding`] and so
+    /// [`LiveView`](crate::LiveView), [`FoldingAggregates`]) keep a touched
+    /// set under one rule (ADR-007): **a checkpoint never saves it**, and
+    /// a projection resumed from one starts without it, even from a
+    /// checkpoint that lists touched entities. (A [`Folding`] you
+    /// serialize yourself still keeps its touched set, as it always has.)
+    /// A projection built from [`origin`](Checkpointable::origin) has touched every
+    /// entity its facts touched; one resumed from a checkpoint has touched
+    /// nothing, and each update adds what the lines it reads touch. So
+    /// after [`open_or_build`](Self::open_or_build), or a
+    /// [`load`](Self::load) and [`update`](Self::update)s, the set holds
+    /// what changed since the checkpoint was loaded, and after a rebuild
+    /// ([`Opened::Built`], [`Update::Rebuilt`]) every entity the stream
+    /// touches. Drain it with `take_touched` when you have refreshed what
+    /// depends on it; saving neither needs nor records that.
+    ///
+    /// After a rebuild, also treat entities you knew before as changed:
+    /// one the rebuilt projection no longer has is not in the set.
     pub fn get_mut(&mut self) -> &mut P {
         &mut self.0.entries.projection
     }
@@ -1076,11 +1122,78 @@ where
 /// version, and the policy. The policy is not saved: bump the version
 /// when you change it.
 ///
-/// The touched set is part of the checkpoint: entities touched and not yet
-/// drained with [`Folding::take_touched`] when it was saved are still
-/// touched when it is resumed. Drain the set, then
-/// [`save`](Checkpointed::save), if the next open should report only what
-/// it reads.
+/// The touched set is not saved (see [`Checkpointed::get_mut`]): the
+/// checkpoint is a [`FoldingCheckpoint`] with an empty touched list, and
+/// it resumes with an empty touched set even from one that lists touched
+/// entities. So after a cold build, [`Folding::take_touched`] gives every
+/// entity the stream touched; after a load, what the lines read since
+/// changed. A `Folding` you serialize yourself still keeps its touched
+/// set, and [`Folding::resume`] still restores it.
+///
+/// A [`LiveView`](crate::LiveView) is a `Folding`, so this makes
+/// `Checkpointed<LiveView<E, V, S, K>, E, V, S>` the ready-made "what is
+/// live", configured with a [`CheckpointId`] and
+/// `FoldPolicy::new().rule(..)`.
+///
+/// # Example
+///
+/// What is live, per track, kept next to the stream:
+///
+/// ```
+/// use serde::{Deserialize, Serialize};
+/// use stainless_facts::index::{CheckpointId, Checkpointed};
+/// use stainless_facts::{
+///     Attr, AttrKey, AttrRule, Fact, FactStreamWriter, FoldPolicy, LiveView, Operation, RefKind,
+///     RefSchema, SchemaVersion,
+/// };
+///
+/// #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// #[serde(tag = "t", content = "v")]
+/// enum Track {
+///     Title(String),
+/// }
+///
+/// impl SchemaVersion for Track {}
+///
+/// // No refs: nothing folds.
+/// impl RefSchema<u64> for Track {
+///     type Attr = ();
+///     const REF_TAGS: &'static [&'static str] = &[];
+///     fn ref_target(&self) -> Option<((), &u64)> {
+///         None
+///     }
+///     fn kind((): ()) -> RefKind {
+///         RefKind::Ref
+///     }
+/// }
+///
+/// type Live = Checkpointed<LiveView<u64, Track, String>, u64, Track, String>;
+///
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("facts.stream");
+/// let at = "2024-01-01T00:00:00Z".parse()?;
+/// let fact = |e: u64, title: &str, op| {
+///     Fact::new(e, Track::Title(title.into()), at, "me".to_owned(), op)
+/// };
+/// let mut writer = FactStreamWriter::open(&path)?;
+/// writer.write_batch(&[fact(1, "Song", Operation::Assert), fact(2, "Other", Operation::Assert)])?;
+///
+/// // `facts.stream.proj.live`; bump the 1 when the rule changes.
+/// let config = || (CheckpointId::new("live", 1).unwrap(), FoldPolicy::new().rule(|_: &AttrKey<()>| AttrRule::default()));
+/// let (live, _) = Live::open_or_build(&path, config())?;
+/// assert_eq!(live.get().entities().collect::<Vec<_>>(), [&1, &2]);
+///
+/// writer.write_batch(&[fact(2, "Other", Operation::Retract)])?;
+/// let (mut live, _) = Live::open_or_build(&path, config())?;
+/// assert_eq!(live.get().entities().collect::<Vec<_>>(), [&1]);
+/// // Only the line read since the checkpoint was loaded.
+/// assert_eq!(live.get_mut().take_touched(), [2].into());
+/// let one = live.get().view(&1).unwrap();
+/// let titles = one.attr(&AttrKey::Known(()));
+/// let title = &titles.current()[0];
+/// assert_eq!((title.value, title.source.as_str()), (&Attr::Known(Track::Title("Song".into())), "me"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 impl<E, V, S, K> Checkpointable<E, V, S> for Folding<E, V, S, K>
 where
     E: Serialize + DeserializeOwned + Eq + Hash + Clone,
@@ -1104,12 +1217,24 @@ where
         Folding::new(policy)
     }
 
+    /// Starts with an empty touched set, also from a checkpoint that lists
+    /// touched entities.
     fn resume(checkpoint: FoldingCheckpoint<E, V, S>, (_, policy): Self::Config) -> Self {
-        Folding::resume(checkpoint, policy)
+        let mut folding = Folding::resume(checkpoint, policy);
+        folding.take_touched();
+        folding
     }
 
     fn observe(&mut self, fact: OpenFact<E, V, S>) {
         self.observe_open(&fact);
+    }
+
+    /// The [`FoldingCheckpoint`], with an empty touched list.
+    fn serialize_checkpoint<Ser: Serializer>(
+        &self,
+        serializer: Ser,
+    ) -> Result<Ser::Ok, Ser::Error> {
+        self.serialize_untouched(serializer)
     }
 }
 
@@ -1122,11 +1247,10 @@ where
 /// policy; bump the version when you change the policy, or what your
 /// aggregator does with a fact.
 ///
-/// It reports no touched set through [`Checkpointed`]: the set
-/// [`apply_open_facts`](FoldingAggregates::apply_open_facts) returns for
-/// each fact is dropped, and none is saved. After an update that read
-/// lines, treat every entity as changed. (A touched set for it is left to
-/// a later release.)
+/// The set [`apply_open_facts`](FoldingAggregates::apply_open_facts)
+/// returns for each fact is collected, and drained with
+/// [`FoldingAggregates::take_touched`]; it is not saved (see
+/// [`Checkpointed::get_mut`]).
 impl<E, V, S, A, K> Checkpointable<E, V, S> for FoldingAggregates<E, V, S, A, K>
 where
     E: Serialize + DeserializeOwned + Eq + Hash + Clone,
@@ -1152,14 +1276,19 @@ where
         FoldingAggregates::new(policy)
     }
 
+    /// Starts with an empty touched set, also from a checkpoint whose
+    /// folding lists touched entities.
     fn resume(
         checkpoint: FoldingAggregatesCheckpoint<E, V, S, A>,
         (_, policy): Self::Config,
     ) -> Self {
-        FoldingAggregates::resume(checkpoint, policy)
+        let mut aggregates = FoldingAggregates::resume(checkpoint, policy);
+        aggregates.forget_touched();
+        aggregates
     }
 
     fn observe(&mut self, fact: OpenFact<E, V, S>) {
-        self.apply_open_facts(std::iter::once(fact), |_| A::default());
+        let touched = self.apply_open_facts(std::iter::once(fact), |_| A::default());
+        self.add_touched(touched);
     }
 }

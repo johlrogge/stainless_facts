@@ -84,6 +84,8 @@ use std::hash::Hash;
 /// kept its aggregate (or its absence). It also holds every entity whose
 /// [`status`](Self::status) changed: such an entity may be absent from the
 /// map afterwards, like a retired key, for example because it was folded.
+/// Fed by `Checkpointed`, it collects those sets for
+/// [`take_touched`](Self::take_touched); none is ever saved.
 ///
 /// # Checkpoints
 ///
@@ -181,6 +183,9 @@ pub struct FoldingAggregates<E, V: RefSchema<E>, S, A, K = ()> {
     aggregates: HashMap<E, A>,
     /// Entities to rebuild. Always empty between batches.
     dirty: HashSet<E>,
+    /// Entities touched by the facts a `Checkpointed` fed it, since the
+    /// last [`take_touched`](Self::take_touched). Not serialized.
+    touched: HashSet<E>,
 }
 
 /// The state of a [`FoldingAggregates`], as serialized: the folding's
@@ -260,6 +265,7 @@ where
             folding: Folding::new(policy),
             aggregates: HashMap::new(),
             dirty: HashSet::new(),
+            touched: HashSet::new(),
         }
     }
 
@@ -273,7 +279,35 @@ where
             folding: Folding::resume(checkpoint.folding, policy),
             aggregates: checkpoint.aggregates.into_iter().collect(),
             dirty: HashSet::new(),
+            touched: HashSet::new(),
         }
+    }
+
+    /// Drain the entities touched by the facts it observed as a
+    /// `Checkpointable` (through `Checkpointed`, with the `index` feature)
+    /// since the last call: the union of the sets
+    /// [`apply_open_facts`](Self::apply_open_facts) returned for them.
+    ///
+    /// [`apply_facts`](Self::apply_facts) and `apply_open_facts` return
+    /// their touched set and do not add to this one, so it stays empty if
+    /// you feed it yourself. It is not serialized: a resumed
+    /// `FoldingAggregates` has touched nothing.
+    pub fn take_touched(&mut self) -> HashSet<E> {
+        std::mem::take(&mut self.touched)
+    }
+
+    /// Add `touched` to the set [`take_touched`](Self::take_touched) drains.
+    #[cfg_attr(not(feature = "index"), allow(dead_code))]
+    pub(crate) fn add_touched(&mut self, touched: HashSet<E>) {
+        self.touched.extend(touched);
+    }
+
+    /// Forget every touched entity, the folding's included, so that it
+    /// serializes with none.
+    #[cfg_attr(not(feature = "index"), allow(dead_code))]
+    pub(crate) fn forget_touched(&mut self) {
+        self.folding.take_touched();
+        self.touched.clear();
     }
 
     /// Fold `facts`, in log order, and return the entities touched; see
