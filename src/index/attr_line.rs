@@ -11,13 +11,16 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value as JsonValue};
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 /// The version of how this crate decodes a line for the value and
 /// attribute indexes (what [`Fact`] and [`Attr`] accept, and how a value
 /// is keyed, stored and restored), recorded in their sidecar headers: bump
 /// it on any change that makes a line read differently.
-pub(crate) const DECODE_VERSION: u32 = 1;
+///
+/// 2: floats are read correctly rounded (serde_json's `float_roundtrip`).
+pub(crate) const DECODE_VERSION: u32 = 2;
 
 /// A JSON text whose [`JsonValue`] round trip the value and attribute
 /// indexes record in their headers ([`probe`]), a safety net: it is meant
@@ -43,9 +46,9 @@ pub(crate) fn probe() -> String {
 /// A value read from a line keeps the line's raw attribute text, which is
 /// what is stored: decoded again as the reader decodes it, it gives
 /// exactly the [`Attr`] the reader decoded, which a serialization need
-/// not (a field skipped when serializing, a float that serde_json reads
-/// back one ULP off without its `float_roundtrip` feature). The text plays
-/// no part in `Eq` or `Hash`.
+/// not (a field skipped when serializing, a `Serialize` that writes a
+/// value otherwise than it reads). The text plays no part in `Eq` or
+/// `Hash`.
 ///
 /// The hash is consistent with that `Eq`: a known value hashes as `V`
 /// does, an unknown one by its tag and by the structure of its `v`, with
@@ -198,6 +201,71 @@ pub(crate) struct AttrLine<E, V> {
     pub(crate) key: Key<V>,
     pub(crate) at: DateTime<Utc>,
     pub(crate) op: Operation,
+    /// Whether the value is known but its serialized tag is not the line's
+    /// own `t` ([`is_retagged`]).
+    pub(crate) retagged: bool,
+}
+
+/// The `t` of an attribute's raw text as written: the member `t` of an
+/// object, or the first element of the sequence form `[t, v]`. `None` if
+/// there is none, or it is not a string.
+pub(crate) fn raw_tag(raw: &str) -> Option<String> {
+    struct RawTag(Option<String>);
+
+    impl<'de> Deserialize<'de> for RawTag {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(RawTagVisitor)
+        }
+    }
+
+    struct RawTagVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for RawTagVisitor {
+        type Value = RawTag;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an attribute")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<RawTag, A::Error> {
+            let mut tag = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "t" && tag.is_none() {
+                    tag = map.next_value::<JsonValue>()?.as_str().map(str::to_owned);
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(RawTag(tag))
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<RawTag, A::Error> {
+            let tag = seq
+                .next_element::<JsonValue>()?
+                .and_then(|t| t.as_str().map(str::to_owned));
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(RawTag(tag))
+        }
+    }
+
+    serde_json::from_str::<RawTag>(raw).ok().and_then(|t| t.0)
+}
+
+/// Whether `attr`, decoded from the raw attribute text `raw`, is a known
+/// value whose serialized tag (`tag`, `None` if it has none) is not the
+/// line's own `t`: read through an alias, or a catch-all variant (such as
+/// `#[serde(other)]`) that takes tags the value type does not otherwise
+/// know. A value type that learns the line's own attribute reads it
+/// differently, so such a line is re-checked after a load, as an unknown
+/// one is. An unknown attribute is never retagged.
+pub(crate) fn is_retagged<V>(attr: &Attr<V>, tag: Option<&str>, raw: &str) -> bool {
+    match attr {
+        Attr::Unknown(_) => false,
+        Attr::Known(_) => match (tag, raw_tag(raw)) {
+            (Some(tag), Some(own)) => tag != own,
+            _ => true,
+        },
+    }
 }
 
 /// Why [`decode_line`] gives no line.
@@ -226,6 +294,7 @@ where
     let (entity, raw, at, _, op) = fact.into_parts();
     let attr = Attr::<V>::from_json_str(raw.get()).map_err(|_| Undecoded::Rejected)?;
     let tag = attr_tag(&attr).map_err(Undecoded::NoTag)?;
+    let retagged = is_retagged(&attr, Some(&tag), raw.get());
     Ok(AttrLine {
         entity,
         tag,
@@ -235,7 +304,44 @@ where
         },
         at,
         op,
+        retagged,
     })
+}
+
+/// Check the retagged positions of an index on their own: strictly
+/// ascending, before `end`, and apart from the `unknown` ones (a retagged
+/// value is known).
+pub(crate) fn check_retagged(
+    retagged: &[StreamPosition],
+    unknown: &HashSet<StreamPosition>,
+    end: StreamPosition,
+) -> Result<(), &'static str> {
+    if !retagged.windows(2).all(|w| w[0] < w[1]) {
+        return Err("retagged positions not strictly ascending");
+    }
+    if retagged.last().is_some_and(|&last| last >= end) {
+        return Err("retagged position at or past end");
+    }
+    if retagged.iter().any(|p| unknown.contains(p)) {
+        return Err("retagged position is also unknown");
+    }
+    Ok(())
+}
+
+/// Whether `line` reads as a known value with no serialized tag, or under
+/// another tag than its own ([`is_retagged`]): what a retagged position
+/// of the value and attribute indexes must still read as after a load.
+pub(crate) fn still_retagged<E, V, S>(line: &[u8]) -> bool
+where
+    E: DeserializeOwned,
+    V: Serialize + DeserializeOwned,
+    S: DeserializeOwned,
+{
+    match decode_line::<E, V, S>(line) {
+        Ok(line) => line.retagged,
+        Err(Undecoded::NoTag(_)) => true,
+        Err(Undecoded::Rejected) => false,
+    }
 }
 
 /// The `t` of a serialized value.

@@ -1,6 +1,6 @@
 [package]
 name = "stainless-facts"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 authors = ["Joakim Ohlrogge"]
 license = "MIT OR Apache-2.0"
@@ -37,7 +37,12 @@ serde = { version = "1.0", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 # `raw_value`: `Attr` decodes from the raw attribute text, so integers wider
 # than 64 bits reach the reader's value type intact.
-serde_json = { version = "1.0", features = ["raw_value"] }
+# `float_roundtrip`: floats are read correctly rounded, so a float written
+# and read again is the same float (an unknown attribute's `v` in a
+# checkpoint resumes exactly). Features unify, so this applies to every
+# serde_json in a dependent's build. 1.0.54 is the first release with
+# `float_roundtrip` (`raw_value` is older).
+serde_json = { version = "1.0.54", features = ["raw_value", "float_roundtrip"] }
 
 # Sync I/O dependencies (only with io feature)
 thiserror = { version = "1.0", optional = true }
@@ -68,3 +73,15 @@ required-features = ["io"]
 [[example]]
 name = "async_basic_usage"
 required-features = ["tokio"]
+
+[[example]]
+name = "bench_bootstrap"
+required-features = ["index"]
+
+[[example]]
+name = "differential_check"
+required-features = ["index"]
+
+[[example]]
+name = "scoped_liveness"
+required-features = ["index"]

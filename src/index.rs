@@ -93,8 +93,10 @@
 //! same header fields as the value index but the tags.
 //!
 //! Both re-check, on the first update after a load, the lines they read as
-//! attributes the value type did not know, so a variant added to it
-//! rebuilds them ([`Staleness::SchemaChanged`]) without a version bump; and
+//! attributes the value type did not know, and the lines it read under
+//! another tag than their own (a catch-all variant, or an alias), so a
+//! variant added to it rebuilds them ([`Staleness::SchemaChanged`]) without
+//! a version bump; and
 //! both fail the load with [`Staleness::SchemaChanged`] (so
 //! `open_or_build` rebuilds) when a stored value no longer decodes as the
 //! value type, for example after a variant was removed.
@@ -114,17 +116,21 @@
 mod attr_line;
 mod attribute;
 mod entities;
+mod projection;
+pub mod projection_laws;
 mod reverse;
 mod sidecar;
 mod value;
 
 pub use attribute::{AttributeIndex, Holding};
 pub use entities::{read_subtree, EntityIndex, Subtree};
+pub use projection::{Aggregates, CheckpointId, Checkpointable, Checkpointed};
 pub use reverse::{Referrer, ReverseIndex};
 pub use value::{HeldValue, Holder, ValueIndex};
 
 use crate::StreamPosition;
 use std::io;
+use std::path::PathBuf;
 use thiserror::Error;
 
 /// Why an index no longer describes its stream.
@@ -188,7 +194,11 @@ pub enum Staleness {
     /// [`UnknownAttribute`](crate::UnknownAttribute)) now decodes as a
     /// known value: a variant was added to the value type. Adding a variant
     /// therefore needs no
-    /// [`SCHEMA_VERSION`](crate::SchemaVersion::SCHEMA_VERSION) bump. And
+    /// [`SCHEMA_VERSION`](crate::SchemaVersion::SCHEMA_VERSION) bump. It
+    /// fires too when a line the index read as a known value under another
+    /// tag than the line's own (a `#[serde(other)]` catch-all, or an
+    /// alias) no longer does: a variant was added beside a catch-all. (A
+    /// `Checkpointed` projection re-checks the same lines.) And
     /// [`ValueIndex::load`] and [`AttributeIndex::load`] fail with it when
     /// a stored value no longer decodes as the value type (a variant was
     /// removed, a payload type changed), or no longer serializes under its
@@ -202,8 +212,9 @@ pub enum Staleness {
     /// answer.
     #[non_exhaustive]
     SchemaChanged {
-        /// The first line, skipped, read as unknown, or with a stored value
-        /// that no longer decodes, that the index now reads differently.
+        /// The first line, skipped, read as unknown, read under another
+        /// tag, or with a stored value that no longer decodes, that the
+        /// index now reads differently.
         at: StreamPosition,
     },
 }
@@ -387,6 +398,38 @@ pub enum IndexError {
         at: StreamPosition,
         /// Why its value cannot be indexed.
         reason: InvalidValueReason,
+    },
+
+    /// A checkpoint name ([`CheckpointId::new`],
+    /// [`Checkpointable::name`]) cannot name a file: it is empty, longer
+    /// than 255 bytes, starts with `.`, or has a character other than an
+    /// ASCII letter, a digit, `-`, `_` or `.`.
+    #[error("Checkpoint name {name:?} is not safe in a file name")]
+    #[non_exhaustive]
+    InvalidName {
+        /// The name.
+        name: String,
+    },
+
+    /// The index or checkpoint file given is the stream itself (the same
+    /// path, a symlink to it, or, on Unix, a hard link): saving it would
+    /// replace the stream. Nothing was read or written.
+    #[error("{} is the stream itself, so it cannot be its index or checkpoint", path.display())]
+    #[non_exhaustive]
+    SidecarIsStream {
+        /// The index or checkpoint path given.
+        path: PathBuf,
+    },
+
+    /// [`Checkpointed::open_or_build_at`] was given the path of an existing
+    /// file that this crate did not write (not a checkpoint, not even a
+    /// torn one), so it does not replace it. Reported as the
+    /// [`Saved::Failed`] of the open: the projection is built and current.
+    #[error("{} is not a checkpoint this crate wrote, so it is not replaced", path.display())]
+    #[non_exhaustive]
+    ForeignFile {
+        /// The file.
+        path: PathBuf,
     },
 }
 
@@ -2193,6 +2236,18 @@ mod tests {
     // ------------------------------------------------------------------
 
     mod attribute;
+
+    // ------------------------------------------------------------------
+    // Checkpointed projections
+    // ------------------------------------------------------------------
+
+    mod projection;
+
+    // ------------------------------------------------------------------
+    // LiveView
+    // ------------------------------------------------------------------
+
+    mod live_view;
 
     // ------------------------------------------------------------------
     // read_subtree

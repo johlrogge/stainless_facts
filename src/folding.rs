@@ -80,6 +80,18 @@
 //! folding a prefix, checkpointing and folding the rest gives exactly the
 //! state of folding the whole log.
 //!
+//! Kept by `Checkpointed` (the `index` feature), a `Folding` saves no
+//! touched set (ADR-007): see its `Checkpointable` impl.
+//!
+//! # What is live: [`LiveView`]
+//!
+//! A `Folding` whose policy absorbs nothing folds no entity, so every
+//! class is one entity and its view is that entity's own live values, per
+//! attribute, under the rule's [`Projection`], with provenance. That is
+//! [`LiveView`], built with [`Folding::view_only`]; list the entities with
+//! [`Folding::entities`] and [`Folding::entities_with`]. With the `index`
+//! feature, `Checkpointed<LiveView<..>>` keeps it next to the stream.
+//!
 //! See ADR-005 in the repository:
 //! docs/adr/005-entity-folding-view.md
 //!
@@ -143,13 +155,14 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
+use std::sync::Arc;
 
 mod aggregates;
 pub use aggregates::{FoldingAggregates, FoldingAggregatesCheckpoint};
 #[cfg(test)]
 mod prune_tests;
 
-type AttrPredicate<A> = Box<dyn Fn(A) -> bool + Send + Sync>;
+type AttrPredicate<A> = Arc<dyn Fn(A) -> bool + Send + Sync>;
 type RuleFn<K> = dyn Fn(&AttrKey<K>) -> AttrRule + Send + Sync;
 
 /// How a [`Folding`] reads absorb edges and folds attributes; see the
@@ -161,9 +174,20 @@ type RuleFn<K> = dyn Fn(&AttrKey<K>) -> AttrRule + Send + Sync;
 /// nothing folds, and reads every attribute with [`AttrRule::default`].
 /// Built with chained calls, so options can be added without breaking
 /// callers.
+///
+/// It is `Clone` whatever `A` and `K`: a clone shares the closures.
 pub struct FoldPolicy<A, K = ()> {
     absorbs: Option<AttrPredicate<A>>,
-    rule: Option<Box<RuleFn<K>>>,
+    rule: Option<Arc<RuleFn<K>>>,
+}
+
+impl<A, K> Clone for FoldPolicy<A, K> {
+    fn clone(&self) -> Self {
+        Self {
+            absorbs: self.absorbs.clone(),
+            rule: self.rule.clone(),
+        }
+    }
 }
 
 impl<A, K> Default for FoldPolicy<A, K> {
@@ -198,7 +222,7 @@ impl<A, K> FoldPolicy<A, K> {
     /// an attribute folds `X` into `T`. The attribute should be a plain ref
     /// ([`RefKind::Ref`](crate::RefKind::Ref)), not a component.
     pub fn absorbs(mut self, absorbs: impl Fn(A) -> bool + Send + Sync + 'static) -> Self {
-        self.absorbs = Some(Box::new(absorbs));
+        self.absorbs = Some(Arc::new(absorbs));
         self
     }
 
@@ -248,7 +272,7 @@ impl<A, K> FoldPolicy<A, K> {
     ) -> FoldPolicy<A, K2> {
         FoldPolicy {
             absorbs: self.absorbs,
-            rule: Some(Box::new(rule)),
+            rule: Some(Arc::new(rule)),
         }
     }
 
@@ -396,11 +420,8 @@ pub struct Claim<'a, E> {
 ///
 /// Deserializing does not validate it, so only deserialize what a
 /// `Folding` serialized.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "E: Serialize, V: Serialize, S: Serialize",
-    deserialize = "E: Deserialize<'de>, V: DeserializeOwned, S: Deserialize<'de>"
-))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(bound(deserialize = "E: Deserialize<'de>, V: DeserializeOwned, S: Deserialize<'de>"))]
 pub struct FoldingCheckpoint<E, V, S> {
     /// Every seen entity with its ledger, in first-seen order.
     entities: Vec<(E, Ledger<V, S>)>,
@@ -410,6 +431,37 @@ pub struct FoldingCheckpoint<E, V, S> {
     /// once, in the order they were first touched: so the checkpoint
     /// serializes the same way every time.
     touched: Vec<E>,
+}
+
+/// A borrowed [`FoldingCheckpoint`], to serialize one: with its own
+/// touched list, or (for a `Checkpointed` folding) an empty one. The one
+/// definition of the format, so both write the same bytes.
+#[derive(Serialize)]
+#[serde(
+    rename = "FoldingCheckpoint",
+    bound(serialize = "E: Serialize, V: Serialize, S: Serialize")
+)]
+struct CheckpointRef<'a, E, V, S> {
+    entities: &'a [(E, Ledger<V, S>)],
+    clock: u64,
+    touched: &'a [E],
+}
+
+impl<E, V, S> FoldingCheckpoint<E, V, S> {
+    /// This checkpoint, borrowed, with `touched` as its touched list.
+    fn with_touched<'a>(&'a self, touched: &'a [E]) -> CheckpointRef<'a, E, V, S> {
+        CheckpointRef {
+            entities: &self.entities,
+            clock: self.clock,
+            touched,
+        }
+    }
+}
+
+impl<E: Serialize, V: Serialize, S: Serialize> Serialize for FoldingCheckpoint<E, V, S> {
+    fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        self.with_touched(&self.touched).serialize(serializer)
+    }
 }
 
 impl<E, V, S> Default for FoldingCheckpoint<E, V, S> {
@@ -700,6 +752,120 @@ pub struct Folding<E, V: RefSchema<E>, S, K = ()> {
     structure: Structure<E>,
 }
 
+/// What is live, per entity and attribute, with provenance: a [`Folding`]
+/// that absorbs nothing (ADR-007).
+///
+/// Build it with [`Folding::view_only`], feed it every fact in log order
+/// ([`observe`](Folding::observe), [`observe_open`](Folding::observe_open)),
+/// and read it with:
+///
+/// - [`view`](Folding::view): an entity's live values, per attribute (by
+///   your [`FoldKey`] `K`, or the tag of an unknown attribute), with the
+///   current value(s) under the attribute's [`Projection`]
+///   ([`FoldedAttr::current`]) and, for each value, its first and last
+///   assert and the source of the last ([`FoldedLive`]);
+/// - [`entities`](Folding::entities): the entities with a live value, in
+///   first-seen order, and [`entities_with`](Folding::entities_with): those
+///   with a live value under one key;
+/// - [`status`](Folding::status): `Live`, `Retired` (seen, nothing live) or
+///   `Unknown`.
+///
+/// Its answers are those of an [`OpenFact`] reader folding each entity's
+/// attribute into a [`LiveSet`](crate::LiveSet) and picking the current
+/// value with [`LatestWins`](crate::LatestWins),
+/// [`EarliestWins`](crate::EarliestWins) or [`Union`](crate::Union): the
+/// ADR-001 liveness rule, so a Retract cancels the equal live value on its
+/// own entity, whoever asserted it. For claims that must be retractable
+/// per source, model them as separate attributes or put the source in the
+/// value (ADR-007, decision 9).
+///
+/// It is a `Folding`, so everything a `Folding` does works: it serializes
+/// as a [`FoldingCheckpoint`], resumes with [`Folding::resume`], and with
+/// the `index` feature is a `Checkpointable`, so
+/// `Checkpointed<LiveView<E, V, S, K>, E, V, S>` keeps it next to the
+/// stream, configured with a `CheckpointId` and the policy
+/// (`FoldPolicy::new().rule(..)`, which absorbs nothing). Turning on
+/// [`FoldPolicy::absorbs`] makes it the folded view of ADR-005, with no
+/// other change.
+///
+/// The value type must implement [`RefSchema<E>`], as for any `Folding`; a
+/// value type with no refs implements it with no ref tags and a
+/// `ref_target` that is always `None` (see the example).
+///
+/// # Example
+///
+/// ```
+/// use chrono::DateTime;
+/// use stainless_facts::{
+///     Attr, AttrKey, AttrRule, Fact, FoldKey, Lineage, LiveView, Operation, Projection,
+///     RefKind, RefSchema,
+/// };
+///
+/// #[derive(Debug, Clone, PartialEq, Eq)]
+/// enum Value {
+///     Title(String),
+///     Tag(String),
+/// }
+///
+/// // No refs, so nothing can fold.
+/// impl RefSchema<u32> for Value {
+///     type Attr = ();
+///     const REF_TAGS: &'static [&'static str] = &[];
+///     fn ref_target(&self) -> Option<((), &u32)> {
+///         None
+///     }
+///     fn kind((): ()) -> RefKind {
+///         RefKind::Ref
+///     }
+/// }
+///
+/// #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// enum Kind {
+///     Title,
+///     Tag,
+/// }
+///
+/// impl FoldKey<Value> for Kind {
+///     fn fold_key(value: &Value) -> Self {
+///         match value {
+///             Value::Title(_) => Kind::Title,
+///             Value::Tag(_) => Kind::Tag,
+///         }
+///     }
+/// }
+///
+/// let mut live: LiveView<u32, Value, &str, Kind> = LiveView::view_only(|key| match key {
+///     AttrKey::Known(Kind::Tag) => AttrRule::new(Projection::Union, Lineage::Merge),
+///     _ => AttrRule::default(), // Latest
+/// });
+///
+/// let at = |s: i64| DateTime::from_timestamp(1_700_000_000 + s, 0).unwrap();
+/// let title = |s: &str| Value::Title(s.into());
+/// let tag = |s: &str| Value::Tag(s.into());
+/// for (e, value, s, by, op) in [
+///     (1, title("Song"), 1, "scanner", Operation::Assert),
+///     (1, title("Song (remaster)"), 2, "user", Operation::Assert),
+///     (1, tag("rock"), 3, "user", Operation::Assert),
+///     (2, tag("jazz"), 4, "scanner", Operation::Assert),
+///     (2, tag("jazz"), 5, "user", Operation::Retract),
+/// ] {
+///     live.observe(&Fact::new(e, value, at(s), by, op));
+/// }
+///
+/// // Entity 2 has nothing live: everything asserted on it was retracted.
+/// assert_eq!(live.entities().collect::<Vec<_>>(), [&1]);
+/// assert_eq!(live.entities_with(&AttrKey::Known(Kind::Tag)).collect::<Vec<_>>(), [&1]);
+///
+/// let track = live.view(&1).unwrap();
+/// let titles = track.attr(&AttrKey::Known(Kind::Title));
+/// let current = &titles.current()[0];
+/// assert_eq!(current.value, &Attr::Known(title("Song (remaster)")));
+/// assert_eq!((*current.source, current.first.at), ("user", at(2)));
+/// // Both titles are live; Latest picks one.
+/// assert_eq!(titles.union().len(), 2);
+/// ```
+pub type LiveView<E, V, S, K = ()> = Folding<E, V, S, K>;
+
 impl<E, V: RefSchema<E>, S, K> fmt::Debug for Folding<E, V, S, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Folding")
@@ -723,6 +889,23 @@ where
 
 impl<E, V, S, K> Folding<E, V, S, K>
 where
+    E: Serialize,
+    V: RefSchema<E> + Serialize,
+    S: Serialize,
+{
+    /// Serialize as a [`FoldingCheckpoint`] with an empty touched list:
+    /// what a `Checkpointed` folding saves (ADR-007).
+    #[cfg_attr(not(feature = "index"), allow(dead_code))]
+    pub(crate) fn serialize_untouched<Ser: Serializer>(
+        &self,
+        serializer: Ser,
+    ) -> Result<Ser::Ok, Ser::Error> {
+        self.state.with_touched(&[]).serialize(serializer)
+    }
+}
+
+impl<E, V, S, K> Folding<E, V, S, K>
+where
     E: Eq + Hash + Clone,
     V: RefSchema<E> + Eq + Clone,
     S: Clone,
@@ -737,6 +920,18 @@ where
             touched: HashSet::new(),
             structure: Structure::default(),
         }
+    }
+
+    /// A [`LiveView`]: a folding whose policy absorbs nothing, reading
+    /// each attribute under `rule` (its [`Projection`] decides which values
+    /// are [`current`](FoldedAttr::current); the [`Lineage`] does not
+    /// matter, as every class is one entity). The same as
+    /// `Folding::new(FoldPolicy::new().rule(rule))`.
+    ///
+    /// For the default rule ([`Projection::Latest`] for every attribute),
+    /// pass `|_| AttrRule::default()`. See [`LiveView`] for an example.
+    pub fn view_only(rule: impl Fn(&AttrKey<K>) -> AttrRule + Send + Sync + 'static) -> Self {
+        Self::new(FoldPolicy::<V::Attr>::new().rule(rule))
     }
 
     /// Resume from a checkpoint, as serialized from a `Folding`, under
@@ -933,6 +1128,30 @@ where
                 holder: self.head(target),
             })
     }
+
+    /// The live heads, in first-seen order: exactly the entities whose
+    /// [`status`](Self::status) is [`EntityStatus::Live`], so exactly those
+    /// with a [`view`](Self::view). An entity is seen when the first fact
+    /// on it is observed, whatever the fact.
+    ///
+    /// For a [`LiveView`], which folds nothing, these are the entities with
+    /// at least one live value: an entity whose every assert was
+    /// retracted, or that only saw retracts, is
+    /// [`Retired`](EntityStatus::Retired) and not listed. With absorb
+    /// edges, an entity folded into another head is not listed either (its
+    /// head is), and a head is always listed.
+    ///
+    /// It walks the seen entities, so a call costs time in their number,
+    /// not in the stream's length; it reads no file.
+    pub fn entities(&self) -> impl Iterator<Item = &E> + '_ {
+        self.state
+            .entities
+            .iter()
+            .filter(|(entity, ledger)| {
+                !ledger.live().is_empty() && !self.structure.head.contains_key(entity)
+            })
+            .map(|(entity, _)| entity)
+    }
 }
 
 impl<E, V, S, K> Folding<E, V, S, K>
@@ -983,6 +1202,45 @@ where
             head,
             entries,
             rule: self.policy.rule.as_deref(),
+        })
+    }
+
+    /// The live heads whose view has a value under `key`, in first-seen
+    /// order: the [`entities`](Self::entities) `e` for which
+    /// `view(&e).unwrap().attr(key)` is not empty.
+    ///
+    /// For a [`LiveView`], these are the entities with at least one live
+    /// value under `key`, a known attribute's [`FoldKey`] or an unknown
+    /// one's tag ([`AttrKey::Unknown`]). With absorb edges, a head is
+    /// listed when a member its rule's [`Lineage`] lets contribute has
+    /// one: under [`Drop`](Lineage::Drop) the head itself, otherwise any
+    /// member.
+    ///
+    /// It walks the live values of the seen entities, so a call costs time
+    /// in their number, not in the stream's length; it reads no file.
+    pub fn entities_with<'a>(&'a self, key: &'a AttrKey<K>) -> impl Iterator<Item = &'a E> + 'a {
+        let lineage = self
+            .policy
+            .rule
+            .as_deref()
+            .map_or_else(AttrRule::default, |rule| rule(key))
+            .lineage;
+        self.entities().filter(move |head| match lineage {
+            Lineage::Drop => self.has_live_under(head, key),
+            Lineage::Merge | Lineage::KeepTarget => self
+                .members(head)
+                .iter()
+                .any(|member| self.has_live_under(member, key)),
+        })
+    }
+
+    /// Whether `entity` has a live value under `key`.
+    fn has_live_under(&self, entity: &E, key: &AttrKey<K>) -> bool {
+        self.ledger(entity).is_some_and(|ledger| {
+            ledger
+                .live()
+                .iter()
+                .any(|live| KeyRef::of(ledger.value_of(live)).is(key))
         })
     }
 
@@ -1569,6 +1827,63 @@ mod tests {
         );
     }
 
+    /// `entities` lists exactly the entities with a view, in first-seen
+    /// order; `entities_with` those whose view has the key, by lineage.
+    #[test]
+    fn entities_lists_the_live_heads_and_entities_with_follows_the_lineage() {
+        let mut folding = FV::new(view_policy());
+        let listed = |folding: &FV| folding.entities().copied().collect::<Vec<_>>();
+        let with = |folding: &FV, key: AttrKey<Kind>| {
+            folding.entities_with(&key).copied().collect::<Vec<_>>()
+        };
+        // D only ever sees a retract: seen, retired, not listed.
+        unput(&mut folding, D, Val::Tag(4));
+        put(&mut folding, C, Val::Tag(3), 1, 0);
+        put(&mut folding, A, Val::Secret(1), 1, 0);
+        put(&mut folding, B, Val::Secret(2), 1, 0);
+        put(&mut folding, B, Val::Tag(2), 1, 0);
+        put(&mut folding, B, Val::Name(2), 1, 0);
+        assert_eq!(listed(&folding), [C, A, B]);
+        assert_eq!(with(&folding, known(Kind::Tag)), [C, B]);
+        assert_eq!(with(&folding, known(Kind::Name)), [B]);
+        assert!(with(&folding, AttrKey::Unknown("Mood".into())).is_empty());
+
+        // C retires; A absorbs B.
+        unput(&mut folding, C, Val::Tag(3));
+        put(&mut folding, A, Val::Absorbs(B), 2, 0);
+        assert_eq!(listed(&folding), [A]);
+        // Tag: Merge, so B's tag counts for A. Secret: Drop, A's own only.
+        assert_eq!(with(&folding, known(Kind::Tag)), [A]);
+        assert_eq!(with(&folding, known(Kind::Secret)), [A]);
+        unput(&mut folding, A, Val::Secret(1));
+        assert!(
+            with(&folding, known(Kind::Secret)).is_empty(),
+            "B's is dropped"
+        );
+        for e in [A, B, C, D, X] {
+            let in_list = listed(&folding).contains(&e);
+            assert_eq!(in_list, folding.view(&e).is_some(), "entity {e}");
+        }
+    }
+
+    /// `view_only` absorbs nothing: an absorb-shaped ref is an ordinary
+    /// value.
+    #[test]
+    fn view_only_folds_nothing() {
+        let mut live: LiveView<Id, Val, u8, Kind> = LiveView::view_only(rules);
+        put(&mut live, A, Val::Absorbs(B), 1, 0);
+        put(&mut live, B, Val::Tag(1), 1, 0);
+        assert_eq!(live.status(&B), EntityStatus::Live);
+        assert_eq!(live.entities().copied().collect::<Vec<_>>(), [A, B]);
+        assert_eq!(
+            live.entities_with(&known(Kind::Absorbs))
+                .copied()
+                .collect::<Vec<_>>(),
+            [A]
+        );
+        assert_eq!(values_of(&live, B, Kind::Tag), vec![(Val::Tag(1), vec![B])]);
+    }
+
     #[test]
     fn folded_values_and_attributes_clone_without_bounds_on_entity_or_source() {
         /// Neither `Clone` nor `Copy`.
@@ -2031,11 +2346,107 @@ mod tests {
             folding
         };
         let (one, two) = (build(), build());
-        let json = serde_json::to_string(&one).expect("serialize");
-        assert_eq!(json, serde_json::to_string(&two).expect("serialize"));
-        let mut expected: Vec<Id> = (10..60).rev().collect();
-        expected.extend([A, X]);
+        assert_eq!(
+            serde_json::to_string(&one).expect("serialize"),
+            serde_json::to_string(&two).expect("serialize")
+        );
+        let expected: Vec<Id> = (10..60).rev().chain([A, X]).collect();
         assert_eq!(one.state.touched, expected);
+    }
+
+    /// The bytes of a `FoldingCheckpoint` are those 0.6 wrote.
+    #[test]
+    fn a_checkpoint_serializes_to_its_golden_bytes() {
+        let mut folding = F::new(policy());
+        assert_at(&mut folding, A, Val::Name(1), 0);
+        absorbs(&mut folding, B, A, 1);
+        let json = serde_json::to_string(&folding).expect("serialize");
+        let golden = concat!(
+            r#"{"entities":["#,
+            r#"[1,{"values":[{"t":"Name","v":1}],"live":{"live":[{"value":0,"#,
+            r#""first":{"at":"2023-11-14T22:13:20Z","seq":0},"#,
+            r#""last":{"at":"2023-11-14T22:13:20Z","seq":0},"source":0}],"next_seq":1}}],"#,
+            r#"[2,{"values":[{"t":"Absorbs","v":1}],"live":{"live":[{"value":0,"#,
+            r#""first":{"at":"2023-11-14T22:13:21Z","seq":1},"#,
+            r#""last":{"at":"2023-11-14T22:13:21Z","seq":1},"source":0}],"next_seq":2}}]],"#,
+            r#""clock":2,"touched":[1,2]}"#
+        );
+        assert_eq!(json, golden);
+        assert_eq!(
+            serde_json::to_string(&folding.state).expect("serialize"),
+            golden
+        );
+    }
+
+    /// What a `Checkpointed` folding saves is its `FoldingCheckpoint` with
+    /// the touched list cleared, byte for byte.
+    #[cfg(feature = "index")]
+    #[test]
+    fn the_untouched_form_is_the_checkpoint_with_touched_cleared() {
+        let mut folding = F::new(policy());
+        assert_at(&mut folding, A, Val::Name(1), 0);
+        absorbs(&mut folding, B, A, 1);
+        assert!(!folding.state.touched.is_empty());
+        let mut untouched = Vec::new();
+        folding
+            .serialize_untouched(&mut serde_json::Serializer::new(&mut untouched))
+            .expect("serialize");
+        let mut cleared = folding.state.clone();
+        cleared.touched.clear();
+        assert_eq!(
+            String::from_utf8(untouched).expect("UTF-8"),
+            serde_json::to_string(&cleared).expect("serialize")
+        );
+    }
+
+    /// A `Folding` serialized by hand (the 0.5 and 0.6 API) keeps the
+    /// entities touched and not yet drained: `resume` gives them back, and
+    /// they are drained as before.
+    #[test]
+    fn a_hand_serialized_folding_round_trips_its_touched_set() {
+        let mut folding = F::new(policy());
+        assert_at(&mut folding, C, Val::Name(1), 0);
+        folding.take_touched();
+        assert_at(&mut folding, A, Val::Name(1), 0);
+        absorbs(&mut folding, B, A, 1);
+        let json = serde_json::to_string(&folding).expect("serialize");
+        assert!(
+            json.ends_with(&format!(r#""touched":[{A},{B}]}}"#)),
+            "{json}"
+        );
+
+        let checkpoint = serde_json::from_str(&json).expect("deserialize");
+        let mut resumed = F::resume(checkpoint, policy());
+        assert_eq!(resumed.state.touched, [A, B]);
+        assert_eq!(
+            serde_json::to_string(&resumed).expect("serialize"),
+            json,
+            "it serializes back to the same checkpoint"
+        );
+        assert_eq!(resumed.take_touched(), set(&[A, B]));
+        assert!(resumed.state.touched.is_empty());
+        assert!(resumed.take_touched().is_empty());
+    }
+
+    /// A checkpoint listing touched entities (as one written by a 0.5 or
+    /// 0.6 `Folding` does) resumes with them touched.
+    #[test]
+    fn a_checkpoint_listing_touched_entities_resumes_with_them_touched() {
+        let mut folding = F::new(policy());
+        assert_at(&mut folding, A, Val::Name(1), 0);
+        absorbs(&mut folding, B, A, 1);
+        folding.take_touched();
+        let mut json: serde_json::Value = serde_json::to_value(&folding).expect("serialize");
+        assert_eq!(json["touched"], serde_json::json!([]));
+        json["touched"] = serde_json::json!([A, B]);
+        let old: FoldingCheckpoint<Id, Val, u8> =
+            serde_json::from_value(json).expect("deserialize");
+        let mut resumed = F::resume(old, policy());
+        assert_eq!(resumed.head(&A), &B);
+        assert_eq!(resumed.entities().collect::<Vec<_>>(), [&B]);
+        assert_eq!(resumed.state.touched, [A, B]);
+        assert_eq!(resumed.take_touched(), set(&[A, B]));
+        assert!(resumed.state.touched.is_empty());
     }
 
     #[test]
@@ -2833,6 +3244,37 @@ mod tests {
             assert!(reached >= n / 10, "reached {reached} of {n}");
         }
 
+        /// `entities()` lists exactly the entities with a view, in the order
+        /// the log first names them; `entities_with(key)` those of them
+        /// with a value under `key`, for every key (every lineage).
+        fn check_listings(folding: &FV, ops: &[Op]) -> Result<(), TestCaseError> {
+            let mut first_seen: Vec<Id> = Vec::new();
+            for op in ops {
+                if !first_seen.contains(&op.entity) {
+                    first_seen.push(op.entity);
+                }
+            }
+            let expected: Vec<Id> = first_seen
+                .into_iter()
+                .filter(|e| folding.view(e).is_some())
+                .collect();
+            let listed: Vec<Id> = folding.entities().copied().collect();
+            prop_assert_eq!(&listed, &expected);
+            for key in keys() {
+                let with: Vec<Id> = expected
+                    .iter()
+                    .copied()
+                    .filter(|e| {
+                        let view = folding.view(e).expect("a listed entity has a view");
+                        !view.attr(&key).union().is_empty()
+                    })
+                    .collect();
+                let listed: Vec<Id> = folding.entities_with(&key).copied().collect();
+                prop_assert_eq!(listed, with, "key {:?}", key);
+            }
+            Ok(())
+        }
+
         fn retract_op(entity: Id, value: Attr<Val>) -> Op {
             Op {
                 assert: false,
@@ -2846,12 +3288,14 @@ mod tests {
         proptest! {
             /// L1 (views): every entity's view, every key with its values,
             /// origins and projections, agrees with the reference model;
-            /// and the view invariants hold.
+            /// and the view invariants hold. `entities` and `entities_with`
+            /// list what the views say.
             #[test]
             fn l1_views_agree_with_the_model(ops in view_ops()) {
                 let folding = fold_view(&ops);
                 prop_assert_eq!(snap_all(&folding), model_views(&ops));
                 check_view_invariants(&folding)?;
+                check_listings(&folding, &ops)?;
             }
 
             /// L4: folding then un-folding restores every view: asserting

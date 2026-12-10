@@ -3,8 +3,8 @@
 //! attribute.
 
 use super::attr_line::{
-    decode_line, restore_key, schema_changed, AttrLine, DecodeFields, Key, StoredKey, TypeFields,
-    Undecoded,
+    check_retagged, decode_line, restore_key, schema_changed, still_retagged, AttrLine,
+    DecodeFields, Key, StoredKey, TypeFields, Undecoded,
 };
 use super::sidecar::{Class, IndexKind, Sidecar};
 use super::{IndexError, Opened, Staleness, Update};
@@ -125,15 +125,20 @@ impl<E: Serialize, V: Serialize> Serialize for AttrEntry<E, V> {
 }
 
 /// The entries of an attribute index: each tag's entities (tags in
-/// first-appearance order), and the positions of every line read as an
-/// attribute `V` does not know. Stored as `{"attributes": [[tag,
-/// [holding, ..]], ..], "unknown": [position, ..]}`.
+/// first-appearance order), the positions of every line read as an
+/// attribute `V` does not know, and of every line read as a known value
+/// under another tag than its own (an alias, a catch-all variant). Stored
+/// as `{"attributes": [[tag, [holding, ..]], ..], "unknown": [position,
+/// ..], "retagged": [position, ..]}`.
 pub(crate) struct Aevt<E, V, S> {
     entries: Vec<AttrEntry<E, V>>,
     /// Tag to its slot in `entries`.
     slot: HashMap<String, usize>,
     /// Lines read as unknown attributes, ascending.
     pub(super) unknown: Vec<StreamPosition>,
+    /// Lines read as known values under another tag than their own,
+    /// ascending.
+    pub(super) retagged: Vec<StreamPosition>,
     source: PhantomData<fn() -> S>,
 }
 
@@ -143,6 +148,7 @@ impl<E, V, S> Default for Aevt<E, V, S> {
             entries: Vec::new(),
             slot: HashMap::new(),
             unknown: Vec::new(),
+            retagged: Vec::new(),
             source: PhantomData,
         }
     }
@@ -154,6 +160,7 @@ impl<E: Clone, V: Clone, S> Clone for Aevt<E, V, S> {
             entries: self.entries.clone(),
             slot: self.slot.clone(),
             unknown: self.unknown.clone(),
+            retagged: self.retagged.clone(),
             source: PhantomData,
         }
     }
@@ -162,7 +169,9 @@ impl<E: Clone, V: Clone, S> Clone for Aevt<E, V, S> {
 /// `slot` is derived from `entries`, so it is not compared.
 impl<E: PartialEq, V: PartialEq, S> PartialEq for Aevt<E, V, S> {
     fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries && self.unknown == other.unknown
+        self.entries == other.entries
+            && self.unknown == other.unknown
+            && self.retagged == other.retagged
     }
 }
 
@@ -174,10 +183,12 @@ impl<E: Serialize, V: Serialize, S> Serialize for Aevt<E, V, S> {
         struct Out<'a, T> {
             attributes: &'a T,
             unknown: &'a [StreamPosition],
+            retagged: &'a [StreamPosition],
         }
         Out {
             attributes: &self.entries,
             unknown: &self.unknown,
+            retagged: &self.retagged,
         }
         .serialize(serializer)
     }
@@ -196,6 +207,7 @@ type StoredHolding<E> = (
 pub(crate) struct AevtStored<E> {
     attributes: Vec<(String, Vec<StoredHolding<E>>)>,
     unknown: Vec<StreamPosition>,
+    retagged: Vec<StreamPosition>,
 }
 
 impl<E: Eq + Hash, V, S> Aevt<E, V, S> {
@@ -282,6 +294,7 @@ where
 {
     const FORMAT: &'static str = "stainless-facts/attribute-index";
     const VERSION: u64 = 1;
+
     const SUFFIX: &'static str = ".aevt";
 
     type Header = AevtHeader;
@@ -337,6 +350,7 @@ where
             index.entries.push(entry);
         }
         index.unknown = stored.unknown;
+        index.retagged = stored.retagged;
         Ok(index)
     }
 
@@ -360,10 +374,13 @@ where
             key,
             at: timestamp,
             op,
-            ..
+            retagged,
         } = line;
         if !key.is_known() {
             self.unknown.push(at);
+        }
+        if retagged {
+            self.retagged.push(at);
         }
         let slot = match self.slot.get(&tag) {
             Some(&slot) => slot,
@@ -443,6 +460,10 @@ where
         if !unknown.is_subset(&indexed) {
             return Err("unknown position is not indexed");
         }
+        check_retagged(&self.retagged, &unknown, end)?;
+        if !self.retagged.iter().all(|p| indexed.contains(p)) {
+            return Err("retagged position is not indexed");
+        }
         Ok(indexed)
     }
 
@@ -457,6 +478,14 @@ where
 
     fn still_unknown(&self, line: &[u8]) -> bool {
         decode_line::<E, V, S>(line).is_ok_and(|line| !line.key.is_known())
+    }
+
+    fn retagged_positions(&self) -> &[StreamPosition] {
+        &self.retagged
+    }
+
+    fn still_retagged(&self, line: &[u8]) -> bool {
+        still_retagged::<E, V, S>(line)
     }
 }
 
@@ -629,6 +658,7 @@ impl<E: fmt::Debug, V: fmt::Debug, S> fmt::Debug for AttributeIndex<E, V, S> {
         f.debug_struct("AttributeIndex")
             .field("entries", &index.entries.entries)
             .field("unknown", &index.entries.unknown)
+            .field("retagged", &index.entries.retagged)
             .field("end", &index.end)
             .field("anchor", &index.anchor)
             .field("indexed", &index.indexed)

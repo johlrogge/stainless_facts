@@ -26,6 +26,74 @@ pub(crate) const ANCHOR_WINDOW: u64 = 4096;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+/// `stream`'s path with `suffix` appended to its file name.
+pub(crate) fn with_suffix(stream: &Path, suffix: &str) -> PathBuf {
+    let mut path = stream.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/// Which existing file [`Sidecar::open_or_build_at`] may replace when it
+/// cannot load it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replace {
+    /// Any: the path is the kind's own, next to the stream.
+    Any,
+    /// Only a file this crate wrote for the kind, even a torn one: the path
+    /// is the caller's, and may hold anything.
+    Ours,
+}
+
+/// `path` made absolute and canonical as far as it exists: a missing file
+/// is its canonical parent joined with its name.
+fn canonical(path: &Path) -> PathBuf {
+    if let Ok(path) = fs::canonicalize(path) {
+        return path;
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match (fs::canonicalize(parent), path.file_name()) {
+        (Ok(parent), Some(name)) => parent.join(name),
+        _ => std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),
+    }
+}
+
+/// Whether `a` and `b` name one file: the same canonical path (through
+/// symlinks), or, on Unix, the same device and inode (hard links).
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    if canonical(a) == canonical(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+    }
+    false
+}
+
+/// Whether the file at `path` is a sidecar of kind `K` as this crate
+/// writes it, or a torn one: its bytes and the start every such sidecar
+/// has (`{"format":"<format>"`) are one a prefix of the other. An empty
+/// file is one. A file that cannot be read is not.
+fn written_by_us<K: IndexKind>(path: &Path) -> bool {
+    let start = format!(r#"{{"format":"{}""#, K::FORMAT);
+    let mut head = Vec::with_capacity(start.len());
+    let read = File::open(path).and_then(|file| {
+        file.take(start.len() as u64).read_to_end(&mut head)?;
+        Ok(())
+    });
+    match read {
+        Ok(()) => start.as_bytes().starts_with(&head),
+        // Gone since: nothing to replace.
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 /// FNV-1a, 64 bit.
 pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(FNV_OFFSET_BASIS, |hash, &byte| {
@@ -89,6 +157,7 @@ pub(crate) trait IndexKind: Serialize + Sized {
     const FORMAT: &'static str;
     /// The sidecar format version this crate writes and reads.
     const VERSION: u64;
+
     /// Appended to the stream's path to name the sidecar.
     const SUFFIX: &'static str;
 
@@ -125,6 +194,18 @@ pub(crate) trait IndexKind: Serialize + Sized {
     /// checks (count, skipped, anchor) follow.
     fn check_entries(&self, end: StreamPosition) -> Result<HashSet<StreamPosition>, &'static str>;
 
+    /// Check the sidecar's `indexed` count against the positions
+    /// [`check_entries`](Self::check_entries) returned. By default an index
+    /// lists every line it indexed, so the two must be equal; a kind that
+    /// lists only some of its lines (a projection lists its unknown
+    /// attributes only) checks what it can.
+    fn check_count(indexed: u64, positions: &HashSet<StreamPosition>) -> Result<(), &'static str> {
+        if indexed != positions.len() as u64 {
+            return Err("indexed does not match the number of positions");
+        }
+        Ok(())
+    }
+
     /// Why the index is stale when the skipped line at `at` now
     /// classifies as something other than [`Class::Skipped`], or the line
     /// at an [`unknown_positions`](Self::unknown_positions) position no
@@ -143,6 +224,22 @@ pub(crate) trait IndexKind: Serialize + Sized {
     /// [`unknown_positions`](Self::unknown_positions), still reads as an
     /// attribute the value type does not know.
     fn still_unknown(&self, _line: &[u8]) -> bool {
+        true
+    }
+
+    /// Positions of lines the kind read as a known value under another tag
+    /// than the line's own `t` (an alias, or a catch-all variant such as
+    /// `#[serde(other)]`), ascending: re-checked after a load, like the
+    /// unknown ones, so that a value type that learned the line's own
+    /// attribute rebuilds the index. None by default.
+    fn retagged_positions(&self) -> &[StreamPosition] {
+        &[]
+    }
+
+    /// Whether `line`, at one of the
+    /// [`retagged_positions`](Self::retagged_positions), still reads as a
+    /// known value under another tag than its own.
+    fn still_retagged(&self, _line: &[u8]) -> bool {
         true
     }
 }
@@ -397,9 +494,7 @@ impl<K: IndexKind> Sidecar<K> {
 
     /// `stream`'s path with [`IndexKind::SUFFIX`] appended.
     pub(super) fn sidecar_path(stream: &Path) -> PathBuf {
-        let mut path = stream.as_os_str().to_owned();
-        path.push(K::SUFFIX);
-        PathBuf::from(path)
+        with_suffix(stream, K::SUFFIX)
     }
 
     /// Load a sidecar as `kind` (empty entries with the expected
@@ -430,9 +525,7 @@ impl<K: IndexKind> Sidecar<K> {
     fn check_consistency(&self) -> Result<(), &'static str> {
         let end = self.end;
         let indexed = self.entries.check_entries(end)?;
-        if self.indexed != indexed.len() as u64 {
-            return Err("indexed does not match the number of positions");
-        }
+        K::check_count(self.indexed, &indexed)?;
         if !self.skipped.windows(2).all(|w| w[0] < w[1]) {
             return Err("skipped not strictly ascending");
         }
@@ -474,8 +567,26 @@ impl<K: IndexKind> Sidecar<K> {
     /// `kind` if it is missing or unusable; save if the index changed and
     /// the stream exists.
     pub(super) fn open_or_build(stream: &Path, kind: K) -> Result<(Self, Opened), IndexError> {
-        let sidecar = Self::sidecar_path(stream);
-        let (index, loaded) = match Self::load(&sidecar, &kind) {
+        Self::open_or_build_at(stream, &Self::sidecar_path(stream), kind, Replace::Any)
+    }
+
+    /// [`open_or_build`](Self::open_or_build) with the sidecar at
+    /// `sidecar`, which `replace` says whether it may replace.
+    ///
+    /// Fails with [`IndexError::SidecarIsStream`], before reading anything,
+    /// if `sidecar` is the stream itself.
+    pub(super) fn open_or_build_at(
+        stream: &Path,
+        sidecar: &Path,
+        kind: K,
+        replace: Replace,
+    ) -> Result<(Self, Opened), IndexError> {
+        if same_file(stream, sidecar) {
+            return Err(IndexError::SidecarIsStream {
+                path: sidecar.to_owned(),
+            });
+        }
+        let (index, loaded) = match Self::load(sidecar, &kind) {
             Ok(mut index) => {
                 let update = index.update(stream)?;
                 (index, Ok(update))
@@ -489,12 +600,20 @@ impl<K: IndexKind> Sidecar<K> {
             }
         };
         let changed = loaded.as_ref().map_or(true, Update::changed);
+        // A sidecar that loaded, or is missing, is not someone else's file.
+        let foreign = replace == Replace::Ours
+            && matches!(loaded, Err(Unusable::Unreadable(_)))
+            && !written_by_us::<K>(sidecar);
         let save = if !changed {
             Saved::NotNeeded
+        } else if foreign {
+            Saved::Failed(IndexError::ForeignFile {
+                path: sidecar.to_owned(),
+            })
         } else {
             match stream.try_exists() {
                 Ok(false) => Saved::Skipped,
-                Ok(true) => match index.save(&sidecar) {
+                Ok(true) => match index.save(sidecar) {
                     Ok(()) => Saved::Written,
                     Err(e) => Saved::Failed(e),
                 },
@@ -612,29 +731,36 @@ impl<K: IndexKind> Sidecar<K> {
         Ok(file)
     }
 
-    /// The first skipped line that no longer classifies as skipped, or
-    /// line at an unknown position that no longer reads as unknown, if any.
+    /// The first skipped line that no longer classifies as skipped, line at
+    /// an unknown position that no longer reads as unknown, or line at a
+    /// retagged position that no longer reads as retagged, if any.
     fn recheck_skipped(&self, file: &File) -> io::Result<Option<Staleness>> {
         let mut reader = BufReader::new(file);
-        let changed = lines_at(&mut reader, &self.skipped, |line| {
-            Ok(!matches!(self.entries.classify(line), Class::Skipped))
+        let mut first_changed = |positions: &[StreamPosition], changed: &dyn Fn(&[u8]) -> bool| {
+            let changed = lines_at(&mut reader, positions, |line| Ok(changed(line)))?;
+            Ok::<_, io::Error>(
+                positions
+                    .iter()
+                    .zip(changed)
+                    .find(|(_, changed)| matches!(changed, Ok(true)))
+                    .map(|(&at, _)| at),
+            )
+        };
+        let skipped = first_changed(&self.skipped, &|line| {
+            !matches!(self.entries.classify(line), Class::Skipped)
         })?;
-        let skipped = self
-            .skipped
-            .iter()
-            .zip(changed)
-            .find(|(_, changed)| matches!(changed, Ok(true)))
-            .map(|(&at, _)| at);
-        let unknown = self.entries.unknown_positions();
-        let changed = lines_at(&mut reader, unknown, |line| {
-            Ok(!self.entries.still_unknown(line))
+        let unknown = first_changed(self.entries.unknown_positions(), &|line| {
+            !self.entries.still_unknown(line)
         })?;
-        let unknown = unknown
-            .iter()
-            .zip(changed)
-            .find(|(_, changed)| matches!(changed, Ok(true)))
-            .map(|(&at, _)| at);
-        Ok(skipped.into_iter().chain(unknown).min().map(K::rechecked))
+        let retagged = first_changed(self.entries.retagged_positions(), &|line| {
+            !self.entries.still_retagged(line)
+        })?;
+        Ok(skipped
+            .into_iter()
+            .chain(unknown)
+            .chain(retagged)
+            .min()
+            .map(K::rechecked))
     }
 
     /// Add the complete lines from `end` up to (about) `len`. Returns the
