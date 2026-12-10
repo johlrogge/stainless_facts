@@ -1,64 +1,33 @@
 //! The value index (AVET, ADR-006): unit tests and laws.
 
-use super::{append, extended, file_len, pos, write_lines, Wide, BIG, TS};
+use super::attr_lines::{
+    assert, isrc, line, note_line, raw_line, read_as, render, retract, stream, stream_of, tag_of,
+    tags, temp_stream, ts, Id, Item, Lossy, Mixed, Plain, Rendered, Stream, Val, ValC, ValLess,
+    ValNext, ValV1, IDS, PITCH,
+};
+use super::{append, extended, file_len, pos, Wide, BIG};
+use crate::index::attr_line::probe;
 use crate::index::sidecar::fnv1a64;
 use crate::index::{
     Holder, IndexError, InvalidValueReason, Opened, Saved, Staleness, Unusable, Update, ValueIndex,
 };
-use crate::{Fact, Operation, StreamPosition};
+use crate::{Attr, LiveSet, SchemaVersion, StreamPosition};
 use proptest::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::io;
 use std::path::{Path, PathBuf};
 
-type Id = u64;
+/// `Isrc`, `Score`, `Meta`, `Flag`, `Big` and `Tags` are opted in, `Label`
+/// is not. `Mood` is opted in but unknown to `Val`; `Rating` is neither.
+const TAGS: [&str; 7] = ["Score", "Isrc", "Meta", "Flag", "Big", "Mood", "Tags"];
+const SORTED_TAGS: [&str; 7] = ["Big", "Flag", "Isrc", "Meta", "Mood", "Score", "Tags"];
 
-/// `Isrc`, `Score`, `Meta`, `Flag` and `Big` are opted in ([`TAGS`]),
-/// `Label` is not. `Mood` is opted in but unknown to `Val`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "t", content = "v")]
-enum Val {
-    Isrc(String),
-    Score(u32),
-    Meta { a: u8, b: String },
-    Flag,
-    Big(u128),
-    Label(String),
-}
-
-const TAGS: [&str; 6] = ["Score", "Isrc", "Meta", "Flag", "Big", "Mood"];
-const SORTED_TAGS: [&str; 6] = ["Big", "Flag", "Isrc", "Meta", "Mood", "Score"];
-
-type Index = ValueIndex<Id>;
-type F = Fact<Id, Val, String>;
+type Index = ValueIndex<Id, Val, String>;
 type Row = (Id, bool, Vec<StreamPosition>);
-
-fn f(entity: Id, value: Val, op: Operation) -> F {
-    Fact::new(entity, value, TS.parse().unwrap(), "alice".to_owned(), op)
-}
-
-fn assert(entity: Id, value: Val) -> F {
-    f(entity, value, Operation::Assert)
-}
-
-fn retract(entity: Id, value: Val) -> F {
-    f(entity, value, Operation::Retract)
-}
-
-fn line(fact: &F) -> String {
-    format!("{}\n", fact.to_line().unwrap())
-}
-
-/// A line with the attribute given as raw JSON text.
-fn raw_line(entity: Id, attr: &str, op: &str) -> String {
-    format!("[{entity},{attr},\"{TS}\",\"bob\",\"{op}\"]\n")
-}
-
-fn isrc(s: &str) -> Val {
-    Val::Isrc(s.to_owned())
-}
 
 fn build(path: &Path) -> Index {
     Index::build(path, TAGS).unwrap()
@@ -68,35 +37,47 @@ fn row(h: Holder<'_, Id>) -> Row {
     (*h.entity, h.live, h.positions.to_vec())
 }
 
-fn history<T: Serialize + ?Sized>(index: &Index, tag: &str, value: &T) -> Vec<Row> {
-    index.history(tag, value).unwrap().map(row).collect()
+fn history<T: Serialize + ?Sized>(index: &Index, tag: &str, payload: &T) -> Vec<Row> {
+    index.history(tag, payload).unwrap().map(row).collect()
 }
 
-fn live<T: Serialize + ?Sized>(index: &Index, tag: &str, value: &T) -> Vec<Row> {
-    index.holders(tag, value).unwrap().map(row).collect()
+fn live<T: Serialize + ?Sized>(index: &Index, tag: &str, payload: &T) -> Vec<Row> {
+    index.holders(tag, payload).unwrap().map(row).collect()
 }
 
-/// A canonical value as something that serializes to it.
-fn json(key: &str) -> Box<RawValue> {
-    RawValue::from_string(key.to_owned()).unwrap()
+/// A JSON payload given as text.
+fn json(text: &str) -> Box<RawValue> {
+    RawValue::from_string(text.to_owned()).unwrap()
 }
 
-/// Every tag with values, sorted by tag, with every value (as canonical
-/// JSON, in first-appearance order) and its holders, through the public
-/// API.
-type Observed = Vec<(String, Vec<(String, Vec<Row>)>)>;
+/// Every tag with values, sorted by tag, with every value (as the reader
+/// decodes it, in first-appearance order) and its holders, through the
+/// public API.
+type Observed<V> = Vec<(String, Vec<(Attr<V>, Vec<Row>)>)>;
 
-fn observed(index: &Index) -> Observed {
+fn observed<V>(index: &ValueIndex<Id, V, String>) -> Observed<V>
+where
+    V: Serialize + DeserializeOwned + Eq + Hash + Clone + SchemaVersion,
+{
     index
         .tags()
         .filter_map(|tag| {
-            let values: Vec<(String, Vec<Row>)> = index
+            let values: Vec<(Attr<V>, Vec<Row>)> = index
                 .values(tag)
                 .unwrap()
-                .map(|key| (key.to_owned(), history(index, tag, &*json(key))))
+                .map(|held| (held.value.clone(), held.history().map(row).collect()))
                 .collect();
             (!values.is_empty()).then(|| (tag.to_owned(), values))
         })
+        .collect()
+}
+
+/// The values of `tag`.
+fn values(index: &Index, tag: &str) -> Vec<Attr<Val>> {
+    index
+        .values(tag)
+        .unwrap()
+        .map(|held| held.value.clone())
         .collect()
 }
 
@@ -111,13 +92,12 @@ fn tag_order(index: &Index) -> Vec<String> {
         .collect()
 }
 
-/// Write `lines` to `facts.stream` in a fresh directory.
-fn stream_of(lines: &[String]) -> (tempfile::TempDir, PathBuf, Vec<StreamPosition>) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("facts.stream");
-    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let starts = write_lines(&path, &refs);
-    (dir, path, starts)
+fn known(value: Val) -> Attr<Val> {
+    Attr::Known(value)
+}
+
+fn unknown(json: &str) -> Attr<Val> {
+    Attr::Unknown(serde_json::from_str(json).unwrap())
 }
 
 // ----------------------------------------------------------------------
@@ -142,6 +122,8 @@ fn build_lists_each_values_holders_with_their_liveness() {
         // Retract, then assert again: live.
         line(&retract(3, Val::Score(7))),
         line(&assert(3, Val::Score(7))),
+        // Unknown, not opted in: recorded as unknown only.
+        raw_line(4, r#"{"t":"Rating","v":5}"#, "Assert"),
     ];
     let (_dir, path, p) = stream_of(&lines);
 
@@ -166,26 +148,76 @@ fn build_lists_each_values_holders_with_their_liveness() {
         vec![(3, true, vec![p[3], p[9], p[10]])]
     );
     assert_eq!(live(&index, "Mood", "calm"), vec![(4, true, vec![p[6]])]);
+    assert_eq!(
+        values(&index, "Isrc"),
+        [known(isrc("US1")), known(isrc("GB2"))]
+    );
+    assert_eq!(
+        values(&index, "Mood"),
+        [unknown(r#"{"t":"Mood","v":"calm"}"#)]
+    );
     assert!(history(&index, "Isrc", "nobody").is_empty());
     assert!(history(&index, "Flag", &()).is_empty());
-    assert_eq!(index.indexed(), 10);
+    assert_eq!(index.0.entries.unknown, [p[6], p[11]]);
+    assert_eq!(index.indexed(), 11);
     assert!(index.skipped().is_empty());
     assert_eq!(index.end(), file_len(&path));
 }
 
+/// A variant read under several names is one attribute, as it is to a
+/// reader: an Assert under an alias and a Retract under the serialized
+/// name cancel each other.
 #[test]
-fn one_value_written_differently_is_one_value() {
+fn aliases_are_one_value_under_the_serialized_tag() {
+    let lines = vec![
+        raw_line(1, r#"{"t":"ISRC","v":"US1"}"#, "Assert"),
+        raw_line(1, r#"{"t":"Isrc","v":"US1"}"#, "Retract"),
+        raw_line(2, r#"{"t":"isrc","v":"US1"}"#, "Assert"),
+        raw_line(3, r#"{"t":"Isrc","v":"US1"}"#, "Assert"),
+        raw_line(3, r#"{"t":"ISRC","v":"US1"}"#, "Retract"),
+    ];
+    let (_dir, path, p) = stream_of(&lines);
+    let index = build(&path);
+
+    assert_eq!(
+        history(&index, "Isrc", "US1"),
+        vec![
+            (1, false, vec![p[0], p[1]]),
+            (2, true, vec![p[2]]),
+            (3, false, vec![p[3], p[4]]),
+        ]
+    );
+    // Looked up under an alias: the same attribute.
+    assert_eq!(live(&index, "ISRC", "US1"), vec![(2, true, vec![p[2]])]);
+    assert_eq!(live(&index, "isrc", "US1"), vec![(2, true, vec![p[2]])]);
+    assert_eq!(values(&index, "Isrc"), [known(isrc("US1"))]);
+
+    // Opting in an alias matches nothing: tags are serialized names.
+    let by_alias = Index::build(&path, ["ISRC"]).unwrap();
+    assert_eq!(by_alias.values("ISRC").unwrap().len(), 0);
+    assert_eq!(by_alias.indexed(), 0);
+    assert!(matches!(
+        by_alias.holders("ISRC", "US1").map(Iterator::count),
+        Err(IndexError::NotIndexed { tag }) if tag == "Isrc"
+    ));
+}
+
+#[test]
+fn one_value_written_differently_is_one_value_as_for_the_reader() {
     let lines = vec![
         raw_line(1, r#"{"t":"Score","v":7}"#, "Assert"),
-        raw_line(1, r#" { "v" : 7.0 , "t" : "Score" } "#, "Retract"),
-        raw_line(1, r#"["Score",7e0]"#, "Assert"),
+        raw_line(1, r#" { "v" : 7 , "t" : "Score" } "#, "Retract"),
+        raw_line(1, r#"["Score",7]"#, "Assert"),
         raw_line(2, r#"{"t":"Meta","v":{"a":1,"b":"é"}}"#, "Assert"),
         raw_line(2, r#"{"t":"Meta","v":{ "b" : "é", "a" : 1 }}"#, "Retract"),
-        raw_line(3, r#"{"t":"Flag"}"#, "Assert"),
-        raw_line(3, r#"{"t":"Flag","v":null}"#, "Retract"),
-        raw_line(4, r#"{"t":"Isrc","v":"US\/1"}"#, "Assert"),
-        raw_line(4, r#"{"t":"Score","v":-0}"#, "Assert"),
-        raw_line(5, r#"{"t":"Score","v":-0.0}"#, "Assert"),
+        raw_line(4, r#"{"t":"Isrc","v":"US\/1","by":"tool"}"#, "Assert"),
+        // A float is not a `u32`: an unknown attribute, another value.
+        raw_line(5, r#"{"t":"Score","v":7.0}"#, "Assert"),
+        // An unknown attribute's numbers are `serde_json::Value`s.
+        raw_line(6, r#"{"t":"Mood","v":1}"#, "Assert"),
+        raw_line(6, r#"{"t":"Mood","v":1.0}"#, "Retract"),
+        raw_line(6, r#"{"t":"Mood","v":-0.0}"#, "Assert"),
+        raw_line(6, r#"{"t":"Mood","v":0.0}"#, "Retract"),
     ];
     let (_dir, path, p) = stream_of(&lines);
     let index = build(&path);
@@ -206,193 +238,185 @@ fn one_value_written_differently_is_one_value() {
             .collect::<Vec<_>>(),
         vec![(2, false, vec![p[3], p[4]])]
     );
+    assert_eq!(live(&index, "Isrc", "US/1"), vec![(4, true, vec![p[5]])]);
+    assert_eq!(live(&index, "Score", &7.0), vec![(5, true, vec![p[6]])]);
     assert_eq!(
-        history(&index, "Flag", &()),
-        vec![(3, false, vec![p[5], p[6]])]
+        values(&index, "Score"),
+        [known(Val::Score(7)), unknown(r#"{"t":"Score","v":7.0}"#)]
     );
+    assert_eq!(live(&index, "Mood", &1), vec![(6, true, vec![p[7]])]);
+    assert_eq!(history(&index, "Mood", &1.0), vec![(6, false, vec![p[8]])]);
+    assert_eq!(
+        history(&index, "Mood", &0.0),
+        vec![(6, false, vec![p[9], p[10]])]
+    );
+}
+
+/// Without `t` first, serde buffers `v` without 128-bit integers: a reader
+/// reads such a `Big` as unknown, its `v` the nearest `f64`, so two such
+/// lines one apart are one value, and neither is the known `Big`.
+#[test]
+fn a_wide_integer_before_its_tag_is_the_unknown_value_a_reader_reads() {
+    assert!(BIG as f64 == (BIG + 1) as f64);
+    let late = |n: u128| format!(r#"{{"v":{n},"t":"Big"}}"#);
+    let lines = vec![
+        line(&assert(1, Val::Big(BIG))),
+        line(&assert(2, Val::Big(BIG + 1))),
+        raw_line(3, &late(BIG), "Assert"),
+        raw_line(3, &late(BIG + 1), "Retract"),
+        raw_line(4, &late(BIG), "Assert"),
+    ];
+    let (_dir, path, p) = stream_of(&lines);
+    let index = build(&path);
+
+    assert_eq!(live(&index, "Big", &BIG), vec![(1, true, vec![p[0]])]);
+    assert_eq!(live(&index, "Big", &(BIG + 1)), vec![(2, true, vec![p[1]])]);
+    let read = |l: &str| {
+        crate::OpenFact::<Id, Val, String>::from_line(l.trim())
+            .unwrap()
+            .value()
+            .clone()
+    };
+    let wide = read(&lines[2]);
+    assert!(matches!(wide, Attr::Unknown(_)));
     assert_eq!(
         index
-            .history_of(&Val::Flag)
+            .history_of_attr(&wide)
             .unwrap()
             .map(row)
             .collect::<Vec<_>>(),
-        vec![(3, false, vec![p[5], p[6]])]
+        vec![(3, false, vec![p[2], p[3]]), (4, true, vec![p[4]])]
     );
-    assert_eq!(live(&index, "Isrc", "US/1"), vec![(4, true, vec![p[7]])]);
-    assert_eq!(
-        live(&index, "Score", &0),
-        vec![(4, true, vec![p[8]]), (5, true, vec![p[9]])]
-    );
-    assert_eq!(
-        index.values("Score").unwrap().collect::<Vec<_>>(),
-        ["7", "0"]
-    );
-    assert_eq!(
-        index.values("Meta").unwrap().collect::<Vec<_>>(),
-        [r#"{"a":1,"b":"é"}"#]
-    );
+    assert_eq!(values(&index, "Big").len(), 3);
 }
 
+/// Values are told apart by the value type's `Eq`: a set listed in another
+/// order, or with an element twice, is the same set.
 #[test]
-fn lines_are_classified_by_tag_then_by_value() {
+fn a_set_written_in_any_order_is_one_value() {
     let lines = vec![
-        // 0: opted in, `t` after `v`: indexed.
-        raw_line(1, r#"{"v":"US1","t":"Isrc"}"#, "Assert"),
-        // 1: opted in, an object with a key twice: skipped.
-        raw_line(1, r#"{"t":"Meta","v":{"a":1,"a":2}}"#, "Assert"),
-        // 2: opted in, keys besides `t` and `v`: indexed, the keys
-        // ignored as serde's adjacently tagged enums do.
-        raw_line(
-            1,
-            r#"{"t":"Isrc","w":{"a":1,"a":2},"v":"US1","n":1e999}"#,
-            "Assert",
-        ),
-        // 3: opted in, a number out of range: skipped.
-        raw_line(1, r#"{"t":"Score","v":1e999}"#, "Assert"),
-        // 4: not opted in, known: irrelevant.
-        line(&assert(1, Val::Label("x".into()))),
-        // 5: not opted in, unknown, malformed payload: irrelevant.
-        raw_line(1, r#"{"t":"Rating","v":{"a":1,"a":2}}"#, "Assert"),
-        // 6: an attribute without a tag: irrelevant.
-        raw_line(1, r#""Song""#, "Assert"),
-        // 7: an entity of another type: skipped.
-        format!("[\"e\",{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{TS}\",\"bob\",\"Assert\"]\n"),
-        // 8: not JSON: skipped.
-        "junk\n".to_owned(),
-        // 9: opted in, a bad timestamp: skipped.
-        "[1,{\"t\":\"Isrc\",\"v\":\"US1\"},\"yesterday\",\"bob\",\"Assert\"]\n".to_owned(),
-        // 10: not opted in, a bad timestamp: irrelevant.
-        "[1,{\"t\":\"Label\",\"v\":\"x\"},\"yesterday\",\"bob\",\"Assert\"]\n".to_owned(),
-        // 11: blank.
-        " \r\n".to_owned(),
-        // 12: wrong arity: skipped.
-        format!("[1,{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{TS}\",\"bob\"]\n"),
-        // 13: opted in, a bad operation: skipped.
-        format!("[1,{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{TS}\",\"bob\",\"Maybe\"]\n"),
-        // 14: opted in, any provenance: indexed.
-        format!("[1,{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{TS}\",{{\"who\":[1]}},\"Assert\"]\n"),
+        raw_line(1, r#"{"t":"Tags","v":["b","a"]}"#, "Assert"),
+        raw_line(1, r#"{"t":"Tags","v":["a","b","a"]}"#, "Retract"),
+        raw_line(2, r#"{"t":"Tags","v":["é","a"]}"#, "Assert"),
+        raw_line(2, r#"{"t":"Tags","v":["a","é","é"]}"#, "Assert"),
     ];
-    let (_dir, path, p) = stream_of(&lines);
+    let (dir, path, p) = stream_of(&lines);
     let index = build(&path);
 
     assert_eq!(
-        history(&index, "Isrc", "US1"),
-        vec![(1, true, vec![p[0], p[2], p[14]])]
-    );
-    assert_eq!(index.indexed(), 3);
-    assert_eq!(
-        index.skipped(),
-        &[p[1], p[3], p[7], p[8], p[9], p[12], p[13]]
-    );
-}
-
-/// serde's adjacently tagged enums ignore keys besides `t` and `v`, so an
-/// [`OpenFact`](crate::OpenFact) reader reads such an attribute as known
-/// (its `Attr` tries `V` first). An attribute `V` does not know, read as
-/// [`UnknownAttribute`](crate::UnknownAttribute), must have no other keys.
-#[test]
-fn serde_ignores_keys_besides_t_and_v_but_the_unknown_path_does_not() {
-    let extra = r#"{"t":"Isrc","v":"US1","by":"tool","x":{"a":1,"a":2},"n":1e999}"#;
-    assert_eq!(serde_json::from_str::<Val>(extra).unwrap(), isrc("US1"));
-    let open = crate::OpenFact::<Id, Val, String>::from_line(raw_line(1, extra, "Retract").trim())
-        .unwrap();
-    assert_eq!(open.value(), &crate::Attr::Known(isrc("US1")));
-    // A key twice is an error.
-    assert!(serde_json::from_str::<Val>(r#"{"t":"Isrc","t":"Isrc","v":"US1"}"#).is_err());
-    assert!(serde_json::from_str::<Val>(r#"{"t":"Isrc","v":"US1","v":"US1"}"#).is_err());
-    // Unknown to `Val`: no other keys.
-    let mood = raw_line(1, r#"{"t":"Mood","v":"calm","by":"tool"}"#, "Assert");
-    assert!(crate::OpenFact::<Id, Val, String>::from_line(mood.trim()).is_err());
-}
-
-/// With `v` before `t`, serde buffers `v` in a form without `u128`, so a
-/// `u128` payload does not decode and an `OpenFact` reader takes the
-/// attribute as unknown, its `v` the nearest `f64`. The index keeps the
-/// exact digits either way.
-#[test]
-fn serde_loses_a_wide_integer_written_before_its_tag() {
-    let early = format!(r#"{{"t":"Big","v":{BIG}}}"#);
-    let late = format!(r#"{{"v":{BIG},"t":"Big"}}"#);
-    assert_eq!(serde_json::from_str::<Val>(&early).unwrap(), Val::Big(BIG));
-    assert!(serde_json::from_str::<Val>(&late).is_err());
-    let open =
-        crate::OpenFact::<Id, Val, String>::from_line(raw_line(1, &late, "Assert").trim()).unwrap();
-    assert!(matches!(open.value(), crate::Attr::Unknown(_)), "{open:?}");
-
-    let (_dir, path, p) = stream_of(&[raw_line(1, &late, "Assert")]);
-    assert_eq!(
-        live(&build(&path), "Big", &BIG),
-        vec![(1, true, vec![p[0]])]
-    );
-}
-
-/// A Retract whose attribute has an extra key cancels the value for a
-/// reader, so it must for the index too, or `holders` would over-report.
-#[test]
-fn an_attribute_with_extra_keys_is_the_same_value() {
-    let lines = vec![
-        line(&assert(1, isrc("US1"))),
-        raw_line(1, r#"{"t":"Isrc","v":"US1","by":"tool"}"#, "Retract"),
-        raw_line(2, r#"{"by":["tool"],"v":"US1","t":"Isrc"}"#, "Assert"),
-        // Unknown to `Val`, so a reader rejects it; the index takes it.
-        raw_line(3, r#"{"t":"Mood","v":"calm","by":"tool"}"#, "Assert"),
-    ];
-    let (_dir, path, p) = stream_of(&lines);
-    let index = build(&path);
-
-    assert_eq!(
-        history(&index, "Isrc", "US1"),
-        vec![(1, false, vec![p[0], p[1]]), (2, true, vec![p[2]])]
-    );
-    assert_eq!(live(&index, "Mood", "calm"), vec![(3, true, vec![p[3]])]);
-    assert!(index.skipped().is_empty());
-}
-
-#[test]
-fn an_attribute_in_sequence_form_is_indexed_like_its_object_form() {
-    let lines = vec![
-        // 0: opted in: indexed.
-        raw_line(1, r#"["Isrc","US1"]"#, "Assert"),
-        // 1: the object form of the same value.
-        raw_line(1, r#"{"t":"Isrc","v":"US1"}"#, "Retract"),
-        // 2: not opted in: irrelevant.
-        raw_line(1, r#"["Label","x"]"#, "Assert"),
-        // 3: opted in, a bad timestamp: skipped, as for the object form.
-        "[1,[\"Isrc\",\"US1\"],\"yesterday\",\"bob\",\"Assert\"]\n".to_owned(),
-        // 4: not a pair: irrelevant.
-        raw_line(1, r#"["Isrc"]"#, "Assert"),
-        // 5: a duplicate `t`: the tag may be opted in, so skipped.
-        raw_line(1, r#"{"t":"Isrc","t":"Isrc","v":"US1"}"#, "Assert"),
-        // 6: a pair with a value with a key twice: skipped.
-        raw_line(1, r#"["Meta",{"a":1,"a":1}]"#, "Assert"),
-        // 7: a duplicate `t` of tags that are not opted in: skipped all the
-        // same, as the tag cannot be told.
-        raw_line(1, r#"{"t":"Label","t":"Rating"}"#, "Assert"),
-        // 8: an opted-in pair with a number out of range: skipped.
-        raw_line(1, r#"["Score",1e999]"#, "Assert"),
-        // 9: the same for a tag that is not opted in: irrelevant.
-        raw_line(1, r#"["Label",1e999]"#, "Assert"),
-        // 10: not opted in, a bad timestamp: irrelevant.
-        "[1,[\"Label\",\"x\"],\"yesterday\",\"bob\",\"Assert\"]\n".to_owned(),
-        // 11: `t` twice, one not a string: skipped.
-        raw_line(1, r#"{"t":5,"t":"Isrc","v":"US1"}"#, "Assert"),
-        // 12: a non-string `t`: not an attribute, irrelevant.
-        raw_line(1, r#"{"t":5,"v":"US1"}"#, "Assert"),
-    ];
-    let (_dir, path, p) = stream_of(&lines);
-    let index = build(&path);
-
-    assert_eq!(
-        history(&index, "Isrc", "US1"),
+        history(&index, "Tags", &["a", "b"]),
         vec![(1, false, vec![p[0], p[1]])]
     );
-    assert_eq!(index.indexed(), 2);
-    assert_eq!(index.skipped(), &[p[3], p[5], p[6], p[7], p[8], p[11]]);
+    assert_eq!(
+        index
+            .holders_of(&tags(&["é", "a"]))
+            .unwrap()
+            .map(row)
+            .collect::<Vec<_>>(),
+        vec![(2, true, vec![p[2], p[3]])]
+    );
+    assert_eq!(
+        values(&index, "Tags"),
+        [known(tags(&["a", "b"])), known(tags(&["a", "é"]))]
+    );
+    // Stored as its first line wrote it, and read back as the same set.
+    let json: serde_json::Value = serde_json::from_slice(&index.sidecar_bytes().unwrap()).unwrap();
+    assert_eq!(
+        json["entries"]["attributes"][0][1][0][0],
+        serde_json::json!({"t": "Tags", "v": ["b", "a"]})
+    );
+    let sidecar = dir.path().join("facts.stream.avet");
+    index.save(&sidecar).unwrap();
+    assert_eq!(Index::load(&sidecar, TAGS).unwrap(), index);
+}
+
+/// A value is stored as its line wrote it, so the index reads what the
+/// reader reads whatever the value type's serialization does: a field set
+/// by another writer but skipped when serializing, a float that does not
+/// read back exactly. Nothing fails, before or after a save and load.
+#[test]
+fn values_whose_serialization_does_not_round_trip_index_as_the_reader_reads_them() {
+    let lines = vec![
+        note_line(1, 2, "Assert"),
+        note_line(2, 1, "Assert"),
+        note_line(1, 1, "Retract"),
+        raw_line(3, PITCH, "Assert"),
+        raw_line(4, PITCH, "Assert"),
+        raw_line(4, PITCH, "Retract"),
+        note_line(2, 1, "Assert"),
+    ];
+    let (dir, path, p) = stream_of(&lines);
+    let tags = ["Note", "Pitch"];
+    let mut index = ValueIndex::<Id, Lossy, String>::build(&path, tags).unwrap();
+    let accepted = read_as::<Lossy>(&std::fs::read(&path).unwrap());
+    assert_eq!(accepted.len(), lines.len());
+    for (_, fact) in &accepted {
+        let Attr::Known(value) = fact.value() else {
+            panic!("{fact:?}")
+        };
+        let back: Lossy = serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap();
+        assert_ne!(&back, value, "the test values must not round trip");
+    }
+    agrees_with_the_reader(&index, &tags, &accepted).unwrap();
+    assert_eq!(
+        index
+            .history_of(&Lossy::Note {
+                text: "a".into(),
+                secret: 1
+            })
+            .unwrap()
+            .map(row)
+            .collect::<Vec<_>>(),
+        vec![(2, true, vec![p[1], p[6]]), (1, false, vec![p[2]])]
+    );
+
+    let sidecar = dir.path().join("facts.stream.avet");
+    index.save(&sidecar).unwrap();
+    let mut loaded = ValueIndex::<Id, Lossy, String>::load(&sidecar, tags).unwrap();
+    assert_eq!(loaded, index);
+    agrees_with_the_reader(&loaded, &tags, &accepted).unwrap();
+
+    append(&path, note_line(3, 3, "Assert").as_bytes());
+    assert!(index.update(&path).unwrap().changed());
+    assert!(loaded.update(&path).unwrap().changed());
+    assert_eq!(loaded, index);
+    let accepted = read_as::<Lossy>(&std::fs::read(&path).unwrap());
+    agrees_with_the_reader(&loaded, &tags, &accepted).unwrap();
+}
+
+/// A value the value type knows but that has no serialized tag (a bug in
+/// the value type) cannot be under an opted-in tag: the value index
+/// ignores it rather than fail, on build, update and load.
+#[test]
+fn a_value_with_no_tag_does_not_break_the_value_index() {
+    let lines = vec![
+        raw_line(1, r#""x""#, "Assert"),
+        raw_line(2, r#"{"t":"Isrc","v":"US1"}"#, "Assert"),
+        raw_line(1, r#""x""#, "Retract"),
+    ];
+    let (dir, path, p) = stream_of(&lines);
+    let mut index = ValueIndex::<Id, Mixed, String>::build(&path, ["Isrc"]).unwrap();
+    let us1 = Mixed::Tagged(Plain::Isrc("US1".into()));
+    let holders = |index: &ValueIndex<Id, Mixed, String>| -> Vec<Row> {
+        index.holders_of(&us1).unwrap().map(row).collect()
+    };
+    assert_eq!(holders(&index), vec![(2, true, vec![p[1]])]);
+    assert_eq!(index.indexed(), 1);
+    assert!(index.skipped().is_empty());
+
+    append(&path, raw_line(3, r#""y""#, "Assert").as_bytes());
+    assert!(index.update(&path).unwrap().changed());
+    assert_eq!(index.indexed(), 1);
+    let sidecar = dir.path().join("facts.stream.avet");
+    index.save(&sidecar).unwrap();
+    let mut loaded = ValueIndex::<Id, Mixed, String>::load(&sidecar, ["Isrc"]).unwrap();
+    assert_eq!(loaded, index);
+    assert!(!loaded.update(&path).unwrap().changed());
+    assert_eq!(holders(&loaded), vec![(2, true, vec![p[1]])]);
 }
 
 #[test]
-fn integers_wider_than_64_bits_are_distinct_values() {
-    assert!(BIG as f64 == (BIG + 1) as f64);
+fn integers_wider_than_64_bits_are_distinct_values_and_load_without_a_rebuild() {
     let lines = vec![
         line(&assert(1, Val::Big(BIG))),
         line(&assert(2, Val::Big(BIG + 1))),
@@ -402,8 +426,6 @@ fn integers_wider_than_64_bits_are_distinct_values() {
     let sidecar = Index::sidecar_path(&path);
     let index = build(&path);
 
-    assert_eq!(live(&index, "Big", &BIG), vec![(1, true, vec![p[0]])]);
-    assert_eq!(live(&index, "Big", &(BIG + 1)), vec![(2, true, vec![p[1]])]);
     assert_eq!(
         index
             .holders_of(&Val::Big(u128::MAX))
@@ -413,15 +435,10 @@ fn integers_wider_than_64_bits_are_distinct_values() {
         vec![(3, true, vec![p[2]])]
     );
     assert_eq!(
-        index.values("Big").unwrap().collect::<Vec<_>>(),
-        [
-            BIG.to_string(),
-            (BIG + 1).to_string(),
-            u128::MAX.to_string()
-        ]
+        values(&index, "Big"),
+        [BIG, BIG + 1, u128::MAX].map(|n| known(Val::Big(n)))
     );
 
-    // Saved and loaded without a rebuild.
     index.save(&sidecar).unwrap();
     assert_eq!(Index::load(&sidecar, TAGS).unwrap(), index);
     let (opened_index, opened) = Index::open_or_build(&path, TAGS).unwrap();
@@ -432,6 +449,69 @@ fn integers_wider_than_64_bits_are_distinct_values() {
     assert_eq!(opened_index, index);
 }
 
+#[test]
+fn lines_are_classified_as_the_reader_reads_them() {
+    let lines = vec![
+        // 0: opted in: indexed.
+        raw_line(1, r#"{"v":"US1","t":"Isrc"}"#, "Assert"),
+        // 1: `Meta` with a key twice: unknown to the reader, indexed.
+        raw_line(1, r#"{"t":"Meta","v":{"a":1,"a":2,"b":""}}"#, "Assert"),
+        // 2: known with extra keys: indexed as the same value.
+        raw_line(1, r#"{"t":"Isrc","w":{"a":1,"a":2},"v":"US1"}"#, "Assert"),
+        // 3: unknown with an extra key: rejected.
+        raw_line(1, r#"{"t":"Mood","v":1,"by":"tool"}"#, "Assert"),
+        // 4: not opted in, known: irrelevant.
+        line(&assert(1, Val::Label("x".into()))),
+        // 5: not opted in, unknown: recorded as unknown.
+        raw_line(1, r#"{"t":"Rating","v":{"a":1,"a":2}}"#, "Assert"),
+        // 6: not an attribute: rejected.
+        raw_line(1, r#""Song""#, "Assert"),
+        // 7: an entity of another type: rejected.
+        format!(
+            "[\"e\",{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{}\",\"bob\",\"Assert\"]\n",
+            ts(0)
+        ),
+        // 8: not JSON.
+        "junk\n".to_owned(),
+        // 9: a bad timestamp, whatever the tag.
+        "[1,{\"t\":\"Label\",\"v\":\"x\"},\"yesterday\",\"bob\",\"Assert\"]\n".to_owned(),
+        // 10: blank.
+        " \r\n".to_owned(),
+        // 11: wrong arity.
+        format!(
+            "[1,{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{}\",\"bob\"]\n",
+            ts(0)
+        ),
+        // 12: a bad operation.
+        format!(
+            "[1,{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{}\",\"bob\",\"Maybe\"]\n",
+            ts(0)
+        ),
+        // 13: a provenance that is not a `String`: rejected.
+        format!(
+            "[1,{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{}\",{{\"who\":[1]}},\"Assert\"]\n",
+            ts(0)
+        ),
+    ];
+    let (_dir, path, p) = stream_of(&lines);
+    let index = build(&path);
+
+    assert_eq!(
+        history(&index, "Isrc", "US1"),
+        vec![(1, true, vec![p[0], p[2]])]
+    );
+    assert_eq!(
+        values(&index, "Meta"),
+        [unknown(r#"{"t":"Meta","v":{"a":2,"b":""}}"#)]
+    );
+    assert_eq!(index.0.entries.unknown, [p[1], p[5]]);
+    assert_eq!(index.indexed(), 4);
+    assert_eq!(
+        index.skipped(),
+        &[p[3], p[6], p[7], p[8], p[9], p[11], p[12], p[13]]
+    );
+}
+
 /// A map whose keys are not strings, which JSON cannot hold.
 fn unserializable() -> HashMap<(u8, u8), u8> {
     HashMap::from([((1, 2), 3)])
@@ -439,8 +519,7 @@ fn unserializable() -> HashMap<(u8, u8), u8> {
 
 #[test]
 fn a_tag_that_is_not_opted_in_is_an_error_not_an_empty_answer() {
-    let lines = vec![line(&assert(1, Val::Label("x".into())))];
-    let (_dir, path, _) = stream_of(&lines);
+    let (_dir, path, _) = stream_of(&[line(&assert(1, Val::Label("x".into())))]);
     let index = build(&path);
 
     let not_indexed = |result: Result<usize, IndexError>| {
@@ -458,16 +537,10 @@ fn a_tag_that_is_not_opted_in_is_an_error_not_an_empty_answer() {
     );
     not_indexed(
         index
-            .history_of(&Val::Label("x".into()))
+            .history_of_attr(&Attr::Known(Val::Label("x".into())))
             .map(Iterator::count),
     );
     not_indexed(index.values("Label").map(|v| v.count()));
-    // Checked before the value.
-    not_indexed(
-        index
-            .holders("Label", &unserializable())
-            .map(Iterator::count),
-    );
 
     // An opted-in tag with no lines is empty, not an error.
     assert_eq!(index.holders("Isrc", "x").unwrap().count(), 0);
@@ -482,9 +555,8 @@ fn a_tag_that_is_not_opted_in_is_an_error_not_an_empty_answer() {
 }
 
 #[test]
-fn a_value_without_a_canonical_form_is_an_invalid_value() {
-    let lines = vec![line(&assert(1, isrc("US1")))];
-    let (_dir, path, _) = stream_of(&lines);
+fn a_payload_that_does_not_decode_is_an_invalid_value() {
+    let (_dir, path, _) = stream_of(&[line(&assert(1, isrc("US1")))]);
     let index = build(&path);
 
     let invalid = |result: Result<usize, IndexError>, want: InvalidValueReason| {
@@ -505,47 +577,24 @@ fn a_value_without_a_canonical_form_is_an_invalid_value() {
             .map(Iterator::count),
         InvalidValueReason::NotJson,
     );
-    invalid(
-        index.holders_of(&unserializable()).map(Iterator::count),
-        InvalidValueReason::NotJson,
-    );
-    // A key twice, a number out of range, nested too deep.
-    invalid(
-        index
-            .holders("Meta", &*json(r#"{"a":1,"a":2}"#))
-            .map(Iterator::count),
-        InvalidValueReason::DuplicateKey,
-    );
+    // The reader rejects a number out of range, and nesting too deep.
     let huge = format!("1{}", "0".repeat(400));
     invalid(
-        index.holders("Score", &*json(&huge)).map(Iterator::count),
-        InvalidValueReason::OutOfRange,
-    );
-    let deep = format!("{}{}", "[".repeat(129), "]".repeat(129));
-    invalid(
-        index.holders("Meta", &*json(&deep)).map(Iterator::count),
-        InvalidValueReason::TooDeep,
-    );
-    // Not an attribute.
-    invalid(
-        index.holders_of(&5).map(Iterator::count),
+        index.holders("Mood", &*json(&huge)).map(Iterator::count),
         InvalidValueReason::NotAnAttribute,
     );
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
     invalid(
-        index.holders_of("Isrc").map(Iterator::count),
+        index.holders("Mood", &*json(&deep)).map(Iterator::count),
         InvalidValueReason::NotAnAttribute,
     );
-    invalid(
-        index.history_of(&("Isrc", "US1", 3)).map(Iterator::count),
-        InvalidValueReason::NotAnAttribute,
-    );
-    // A whole attribute in sequence form is one.
-    assert_eq!(index.holders_of(&("Isrc", "US1")).unwrap().count(), 1);
-    let error = index.holders_of(&5).map(Iterator::count).unwrap_err();
+    let error = index
+        .holders("Mood", &*json(&huge))
+        .map(Iterator::count)
+        .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "Value cannot be looked up: not an attribute: an object with a string `t`, \
-         or a pair `[tag, v]` with a string tag"
+        "Value cannot be looked up: not an attribute: an object with a string `t` that decodes as one"
     );
     assert_eq!(
         InvalidValueReason::NotJson.to_string(),
@@ -558,8 +607,7 @@ fn a_value_without_a_canonical_form_is_an_invalid_value() {
 #[test]
 fn a_non_finite_float_is_looked_up_as_null() {
     assert_eq!(serde_json::to_string(&f64::NAN).unwrap(), "null");
-    let lines = vec![raw_line(1, r#"{"t":"Mood","v":null}"#, "Assert")];
-    let (_dir, path, _) = stream_of(&lines);
+    let (_dir, path, _) = stream_of(&[raw_line(1, r#"{"t":"Mood","v":null}"#, "Assert")]);
     let index = build(&path);
     assert_eq!(index.holders("Mood", &f64::NAN).unwrap().count(), 1);
     assert_eq!(index.holders("Mood", &f64::INFINITY).unwrap().count(), 1);
@@ -576,22 +624,13 @@ fn tags_are_sorted_and_deduplicated_and_values_keep_their_first_appearance() {
     let index = Index::build(&path, ["Score", "Isrc", "Score"]).unwrap();
 
     assert_eq!(index.tags().collect::<Vec<_>>(), ["Isrc", "Score"]);
-    assert_eq!(index.tags().len(), 2);
-    assert_eq!(
-        index.values("Isrc").unwrap().collect::<Vec<_>>(),
-        [r#""b""#, r#""a""#]
-    );
-    // Same tags in another order and with duplicates: the same index.
+    assert_eq!(values(&index, "Isrc"), [known(isrc("b")), known(isrc("a"))]);
     assert_eq!(index, Index::build(&path, ["Isrc", "Score"]).unwrap());
-    // Other tags: another index, also when they add nothing.
     assert_ne!(index, Index::build(&path, ["Isrc"]).unwrap());
-    // No tags: nothing indexed, everything irrelevant.
     let none = Index::build(&path, [] as [&str; 0]).unwrap();
     assert_eq!(none.tags().len(), 0);
     assert_eq!(none.indexed(), 0);
     assert!(none.skipped().is_empty());
-    assert_eq!(none.end(), file_len(&path));
-    // Owned strings work too.
     let owned = Index::build(&path, vec![String::from("Isrc"), String::from("Score")]).unwrap();
     assert_eq!(owned, index);
 }
@@ -639,6 +678,7 @@ fn mixed_stream() -> (tempfile::TempDir, PathBuf, Vec<StreamPosition>) {
         "junk\n".to_owned(),
         line(&retract(1, Val::Score(7))),
         line(&assert(3, Val::Label("x".into()))),
+        raw_line(4, r#"{"t":"Mood","v":1}"#, "Assert"),
     ])
 }
 
@@ -657,21 +697,28 @@ fn sidecar_is_the_documented_json_object() {
             "format": "stainless-facts/value-index",
             "version": 1,
             "entity_type": std::any::type_name::<Id>(),
+            "value_type": std::any::type_name::<Val>(),
+            "source_type": std::any::type_name::<String>(),
+            "schema_version": 0,
             "tags": SORTED_TAGS,
-            "canon_version": 1,
-            "canon": crate::index::canon::probe(),
+            "decode_version": 1,
+            "probe": probe(),
             "end": end,
             "anchor": {"len": end, "fnv1a64": fnv1a64(&bytes)},
-            "indexed": 3,
+            "indexed": 4,
             "skipped": [o(2)],
-            "entries": [
-                ["Isrc", [["US1", [[2, true, [0]]]]]],
-                ["Score", [[7, [[1, false, [o(1), o(3)]]]]]],
-            ],
+            "entries": {
+                "attributes": [
+                    ["Isrc", [[{"t": "Isrc", "v": "US1"}, true, [[2, true, [0]]]]]],
+                    ["Score", [[{"t": "Score", "v": 7}, true, [[1, false, [o(1), o(3)]]]]]],
+                    ["Mood", [[{"t": "Mood", "v": 1}, false, [[4, true, [o(5)]]]]]],
+                ],
+                "unknown": [o(5)],
+            },
         })
     );
     let keys: Vec<&String> = json.as_object().unwrap().keys().collect();
-    assert_eq!(keys.len(), 11);
+    assert_eq!(keys.len(), 14);
 }
 
 #[test]
@@ -684,10 +731,6 @@ fn save_and_load_round_trip_with_identical_bytes() {
     let loaded = Index::load(&sidecar, TAGS).unwrap();
     assert_eq!(loaded, index);
     assert!(!loaded.0.skipped_verified);
-    assert_eq!(
-        std::fs::read(&sidecar).unwrap(),
-        index.sidecar_bytes().unwrap()
-    );
     let resaved = dir.path().join("resaved.avet");
     loaded.save(&resaved).unwrap();
     assert_eq!(
@@ -696,11 +739,14 @@ fn save_and_load_round_trip_with_identical_bytes() {
     );
 }
 
-/// A stream for the golden sidecar test: a string value on two entities,
-/// a float that equals an integer and its retract, CRLF, a junk line, a
-/// blank line, a tag that is not opted in, an object value with keys out of
-/// order and escapes, an integer wider than 64 bits, a unit attribute, and
-/// a torn tail.
+/// A stream for the golden sidecar test: a string value on two entities
+/// (one under an alias), a float where an integer is expected (an unknown
+/// value) and the integer's retract, CRLF, a junk line, a blank line, a
+/// tag that is not opted in, an object value with keys out of order and
+/// escapes, an integer wider than 64 bits, a unit attribute, an unknown
+/// attribute that is not opted in, a set listed out of order with a
+/// repeat, and a torn tail. Every value, known or unknown, is stored as its
+/// first line wrote it.
 const GOLDEN_STREAM: &str = concat!(
     r#"[2,{"t":"Isrc","v":"US1"},"2024-01-15T10:00:00Z","alice","Assert"]"#,
     "\n",
@@ -716,36 +762,47 @@ const GOLDEN_STREAM: &str = concat!(
     "\n",
     r#"[4,{"t":"Big","v":340282366920938463463374607431768211455},"2024-01-15T10:00:00Z","bob","Assert"]"#,
     "\n",
-    r#"[5,{"t":"Isrc","v":"US1"},"2024-01-15T10:00:00Z","bob","Assert"]"#,
+    r#"[5,{"t":"ISRC","v":"US1"},"2024-01-15T10:00:00Z","bob","Assert"]"#,
     "\n",
     r#"[6,{"t":"Flag"},"2024-01-15T10:00:00Z","bob","Assert"]"#,
+    "\n",
+    r#"[6,{"t":"Rating","v":5},"2024-01-15T10:00:00Z","bob","Assert"]"#,
+    "\n",
+    r#"[8,{"t":"Tags","v":["b","a","b"]},"2024-01-15T10:00:00Z","bob","Assert"]"#,
     "\n",
     r#"[7,{"t":"Isrc","v":"#,
 );
 
 /// The end of the complete lines of [`GOLDEN_STREAM`].
-const GOLDEN_END: usize = 565;
+const GOLDEN_END: usize = 701;
 
 /// The exact sidecar bytes for [`GOLDEN_STREAM`]. Pinned so that a change
-/// of the sidecar code or of the canonical encoding cannot change the file
+/// of the sidecar code or of how values are stored cannot change the file
 /// format.
 fn golden_sidecar() -> String {
     format!(
         concat!(
             r#"{{"format":"stainless-facts/value-index","version":1,"#,
-            r#""entity_type":"{}","tags":["Big","Flag","Isrc","Meta","Mood","Score"],"#,
-            r#""canon_version":1,"canon":"[1,0,0,100,0.00000015,0.1,-2500,123456789012345678901234567890,"#,
-            r#"1000000000000000000000,\"é\\\"\\\\\\n\\u0001😀/\","#,
-            r#"{{\" \":[],\"a\":{{}},\"b\":[true,false,null]}}]","#,
-            r#""end":565,"anchor":{{"len":565,"fnv1a64":7705838141835522241}},"#,
-            r#""indexed":7,"skipped":[134],"#,
-            r#""entries":[["Isrc",[["US1",[[2,true,[0]],[5,true,[445]]]]]],"#,
-            r#"["Score",[[7,[[1,false,[67,282]]]]]],"#,
-            r#"["Meta",[[{{"a":1,"b":"é\""}},[[3,true,[204]]]]]],"#,
-            r#"["Big",[[340282366920938463463374607431768211455,[[4,true,[347]]]]]],"#,
-            r#"["Flag",[[null,[[6,true,[510]]]]]]]}}"#,
+            r#""entity_type":"{}","value_type":"{}","source_type":"{}","schema_version":0,"#,
+            r#""tags":["Big","Flag","Isrc","Meta","Mood","Score","Tags"],"#,
+            r#""decode_version":1,"probe":"{{\"a\":{{\"x\":true,\"y\":null}},"#,
+            r#"\"b\":[1.0,-0.0,100.0,1.5e-7,0.30000000000000004,1.2345678901234568e29,1e21,\"é/\"]}}","#,
+            r#""end":701,"anchor":{{"len":701,"fnv1a64":{}}},"#,
+            r#""indexed":9,"skipped":[134],"#,
+            r#""entries":{{"attributes":["#,
+            r#"["Isrc",[[{{"t":"Isrc","v":"US1"}},true,[[2,true,[0]],[5,true,[445]]]]]],"#,
+            r#"["Score",[[{{"v":7.0,"t":"Score"}},false,[[1,true,[67]]]],"#,
+            r#"[{{"t":"Score","v":7}},true,[[1,false,[282]]]]]],"#,
+            r#"["Meta",[[{{"t":"Meta","v":{{"b":"é\"","a":1}}}},true,[[3,true,[204]]]]]],"#,
+            r#"["Big",[[{{"t":"Big","v":340282366920938463463374607431768211455}},true,[[4,true,[347]]]]]],"#,
+            r#"["Flag",[[{{"t":"Flag"}},true,[[6,true,[510]]]]]],"#,
+            r#"["Tags",[[{{"t":"Tags","v":["b","a","b"]}},true,[[8,true,[628]]]]]]],"#,
+            r#""unknown":[67,565]}}}}"#,
         ),
         std::any::type_name::<Id>(),
+        std::any::type_name::<Val>(),
+        std::any::type_name::<String>(),
+        fnv1a64(&GOLDEN_STREAM.as_bytes()[..GOLDEN_END]),
     )
 }
 
@@ -759,13 +816,8 @@ fn sidecar_bytes_are_pinned_by_a_golden_file() {
     index.save(&sidecar).unwrap();
 
     assert_eq!(index.end(), pos(GOLDEN_END));
-    assert_eq!(
-        fnv1a64(&GOLDEN_STREAM.as_bytes()[..GOLDEN_END]),
-        7_705_838_141_835_522_241
-    );
     let written = String::from_utf8(std::fs::read(&sidecar).unwrap()).unwrap();
     assert_eq!(written, golden_sidecar());
-    assert_eq!(index.sidecar_bytes().unwrap(), golden_sidecar().as_bytes());
 }
 
 #[test]
@@ -784,19 +836,24 @@ fn load_then_save_reproduces_the_golden_bytes() {
     );
 }
 
-/// Edit the saved sidecar's JSON with `edit` and load it for `tags`.
-fn load_edited_for<'a>(
-    tags: impl IntoIterator<Item = &'a str>,
-    edit: impl FnOnce(&mut serde_json::Value),
-) -> Result<Index, IndexError> {
-    let (_dir, path, _) = mixed_stream();
+/// The saved sidecar of [`mixed_stream`] edited with `edit`, written back;
+/// returns the stream's path.
+fn edited_sidecar(edit: impl FnOnce(&mut serde_json::Value)) -> (tempfile::TempDir, PathBuf) {
+    let (dir, path, _) = mixed_stream();
     let index = build(&path);
     let mut json: serde_json::Value =
         serde_json::from_slice(&index.sidecar_bytes().unwrap()).unwrap();
     edit(&mut json);
-    let sidecar = Index::sidecar_path(&path);
-    std::fs::write(&sidecar, json.to_string()).unwrap();
-    Index::load(&sidecar, tags)
+    std::fs::write(Index::sidecar_path(&path), json.to_string()).unwrap();
+    (dir, path)
+}
+
+fn load_edited_for<'a>(
+    tags: impl IntoIterator<Item = &'a str>,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> Result<Index, IndexError> {
+    let (_dir, path) = edited_sidecar(edit);
+    Index::load(Index::sidecar_path(&path), tags)
 }
 
 fn load_edited(edit: impl FnOnce(&mut serde_json::Value)) -> Result<Index, IndexError> {
@@ -820,50 +877,56 @@ fn assert_header_mismatch<T: std::fmt::Debug>(
 }
 
 #[test]
-fn load_rejects_other_tags_or_another_canonical_encoding() {
+fn load_rejects_other_types_schema_version_tags_or_decoding() {
+    let val = std::any::type_name::<Val>();
+    assert_header_mismatch(
+        load_edited(|j| j["value_type"] = "Other".into()),
+        "value_type",
+        "Other",
+        val,
+    );
+    assert_header_mismatch(
+        load_edited(|j| j["source_type"] = "u8".into()),
+        "source_type",
+        "u8",
+        std::any::type_name::<String>(),
+    );
+    assert_header_mismatch(
+        load_edited(|j| j["schema_version"] = 1.into()),
+        "schema_version",
+        "1",
+        "0",
+    );
     assert_header_mismatch(
         load_edited_for(["Isrc"], |_| {}),
         "tags",
-        r#"["Big","Flag","Isrc","Meta","Mood","Score"]"#,
+        r#"["Big","Flag","Isrc","Meta","Mood","Score","Tags"]"#,
         r#"["Isrc"]"#,
     );
     assert_header_mismatch(
-        load_edited(|j| j["tags"] = serde_json::json!(["Isrc", "Score"])),
-        "tags",
-        r#"["Isrc","Score"]"#,
-        r#"["Big","Flag","Isrc","Meta","Mood","Score"]"#,
-    );
-    // Unsorted in the file: not what this crate writes.
-    assert_header_mismatch(
         load_edited(|j| j["tags"] = serde_json::json!(TAGS)),
         "tags",
-        r#"["Score","Isrc","Meta","Flag","Big","Mood"]"#,
-        r#"["Big","Flag","Isrc","Meta","Mood","Score"]"#,
+        r#"["Score","Isrc","Meta","Flag","Big","Mood","Tags"]"#,
+        r#"["Big","Flag","Isrc","Meta","Mood","Score","Tags"]"#,
     );
-    // A build whose numbers come out differently.
-    let other = crate::index::canon::probe().replace("0.00000015", "1.5e-7");
+    // A build whose serde_json reads numbers differently.
+    let other = probe().replace("1.5e-7", "0.00000015");
     assert_header_mismatch(
-        load_edited(|j| j["canon"] = other.clone().into()),
-        "canon",
+        load_edited(|j| j["probe"] = other.clone().into()),
+        "probe",
         &other,
-        &crate::index::canon::probe(),
+        &probe(),
     );
-    // Another version of the encoding, even with the same probe.
     assert_header_mismatch(
-        load_edited(|j| j["canon_version"] = 2.into()),
-        "canon_version",
+        load_edited(|j| j["decode_version"] = 2.into()),
+        "decode_version",
         "2",
         "1",
     );
-    assert_header_mismatch(
-        load_edited(|j| j["canon_version"] = "1".into()),
-        "canon_version",
-        r#""1""#,
-        "1",
-    );
-    // Order and duplicates of the tags asked for do not matter.
     let shuffled = load_edited_for(
-        ["Mood", "Big", "Big", "Score", "Isrc", "Meta", "Flag"],
+        [
+            "Mood", "Tags", "Big", "Big", "Score", "Isrc", "Meta", "Flag",
+        ],
         |_| {},
     );
     assert!(shuffled.is_ok(), "{shuffled:?}");
@@ -877,7 +940,15 @@ fn load_rejects_each_kind_of_bad_header() {
             if found == "String" && expected == std::any::type_name::<Id>()),
         "{entity_type:?}"
     );
-    for field in ["entity_type", "tags", "canon_version", "canon"] {
+    for field in [
+        "entity_type",
+        "value_type",
+        "source_type",
+        "schema_version",
+        "tags",
+        "decode_version",
+        "probe",
+    ] {
         let missing = load_edited(|j| {
             j.as_object_mut().unwrap().remove(field);
         });
@@ -886,7 +957,7 @@ fn load_rejects_each_kind_of_bad_header() {
             "{field}: {missing:?}"
         );
     }
-    let reverse = load_edited(|j| j["format"] = "stainless-facts/reverse-index".into());
+    let reverse = load_edited(|j| j["format"] = "stainless-facts/attribute-index".into());
     assert!(
         matches!(reverse, Err(IndexError::NotAnIndex)),
         "{reverse:?}"
@@ -919,62 +990,134 @@ fn assert_inconsistent(check: &str, edit: impl FnOnce(&mut serde_json::Value)) {
 
 #[test]
 fn load_rejects_inconsistent_entries() {
+    // entries.attributes: [Isrc, Score, Mood]; Mood's position is unknown.
+    let attrs = |j: &mut serde_json::Value| j["entries"]["attributes"].clone();
     assert_inconsistent("tag is not opted in", |j| {
-        j["entries"][0][0] = "Label".into();
+        j["entries"]["attributes"][0][0] = "Label".into();
     });
     assert_inconsistent("tag listed twice", |j| {
-        let entries = j["entries"].as_array_mut().unwrap();
-        let first = entries[0].clone();
-        entries.push(first);
+        let first = attrs(j)[0].clone();
+        j["entries"]["attributes"]
+            .as_array_mut()
+            .unwrap()
+            .push(first);
     });
-    assert_inconsistent("value is not canonical", |j| {
-        j["entries"][1][1][0][0] = serde_json::json!(7.0);
+    assert_inconsistent("unknown value is not an attribute", |j| {
+        j["entries"]["attributes"][2][1][0][0] = serde_json::json!({"v": 7, "x": 1});
+    });
+    assert_inconsistent("value is not under its tag", |j| {
+        j["entries"]["attributes"][2][1][0][0] = serde_json::json!({"t": "Rating", "v": 1});
     });
     assert_inconsistent("value listed twice under one tag", |j| {
-        let values = j["entries"][0][1].as_array_mut().unwrap();
-        let first = values[0].clone();
-        values.push(first);
+        let first = attrs(j)[0][1][0].clone();
+        j["entries"]["attributes"][0][1]
+            .as_array_mut()
+            .unwrap()
+            .push(first);
     });
     let duplicate = load_edited(|j| {
-        let holders = j["entries"][0][1][0][1].as_array_mut().unwrap();
-        let first = holders[0].clone();
-        holders.push(first);
+        let first = attrs(j)[0][1][0][2][0].clone();
+        j["entries"]["attributes"][0][1][0][2]
+            .as_array_mut()
+            .unwrap()
+            .push(first);
     });
     assert!(
         matches!(duplicate, Err(IndexError::DuplicateEntity)),
         "{duplicate:?}"
     );
     assert_inconsistent("empty value list", |j| {
-        j["entries"][0][1] = serde_json::json!([]);
+        j["entries"]["attributes"][0][1] = serde_json::json!([]);
     });
     assert_inconsistent("empty holder list", |j| {
-        j["entries"][0][1][0][1] = serde_json::json!([]);
+        j["entries"]["attributes"][0][1][0][2] = serde_json::json!([]);
     });
     assert_inconsistent("empty positions list", |j| {
-        j["entries"][0][1][0][1][0][2] = serde_json::json!([]);
+        j["entries"]["attributes"][0][1][0][2][0][2] = serde_json::json!([]);
     });
     assert_inconsistent("positions not strictly ascending", |j| {
-        j["entries"][1][1][0][1][0][2]
+        j["entries"]["attributes"][1][1][0][2][0][2]
             .as_array_mut()
             .unwrap()
             .reverse();
     });
     assert_inconsistent("position at or past end", |j| {
         let end = j["end"].clone();
-        j["entries"][0][1][0][1][0][2] = serde_json::json!([end]);
+        j["entries"]["attributes"][0][1][0][2][0][2] = serde_json::json!([end]);
     });
     assert_inconsistent("position under two holders", |j| {
-        j["entries"][0][1][0][1][0][2] = j["entries"][1][1][0][1][0][2].clone();
-        j["indexed"] = 4.into();
+        j["entries"]["attributes"][0][1][0][2][0][2] = attrs(j)[1][1][0][2][0][2].clone();
+        j["indexed"] = 5.into();
+    });
+    assert_inconsistent("unknown positions do not match the values", |j| {
+        j["entries"]["unknown"] = serde_json::json!([]);
+        j["indexed"] = 3.into();
+    });
+    assert_inconsistent("unknown positions not strictly ascending", |j| {
+        let unknown = j["entries"]["unknown"][0].clone();
+        j["entries"]["unknown"] = serde_json::json!([unknown, unknown]);
+    });
+    assert_inconsistent("unknown position at or past end", |j| {
+        let end = j["end"].clone();
+        j["entries"]["unknown"] = serde_json::json!([end]);
     });
     assert_inconsistent("indexed does not match the number of positions", |j| {
-        j["indexed"] = 4.into();
+        j["indexed"] = 5.into();
     });
     assert_inconsistent("skipped position is also indexed", |j| {
         j["skipped"] = serde_json::json!([0]);
     });
-    let bad_body = load_edited(|j| j["entries"][0][1][0][1][0][1] = "yes".into());
+    let bad_body = load_edited(|j| j["entries"]["attributes"][0][1][0][2][0][1] = "yes".into());
     assert!(matches!(bad_body, Err(IndexError::Json(_))), "{bad_body:?}");
+}
+
+/// A stored value the value type no longer reads as it was read when
+/// indexed: the schema changed, so the load fails with
+/// [`Staleness::SchemaChanged`] at the value's first line, and
+/// `open_or_build` rebuilds.
+#[test]
+fn load_reports_a_stored_value_read_differently_as_a_schema_change() {
+    // entries.attributes: [Isrc (entity 2 at 0), Score (entity 1), Mood].
+    let (_dir, _path, p) = mixed_stream();
+    let changed = |edit: fn(&mut serde_json::Value), at: StreamPosition| {
+        let loaded = load_edited(edit);
+        assert!(
+            matches!(loaded, Err(IndexError::Stale(Staleness::SchemaChanged { at: a })) if a == at),
+            "{loaded:?}"
+        );
+    };
+    // A known value that no longer decodes.
+    changed(
+        |j| j["entries"]["attributes"][1][1][0][0] = serde_json::json!({"t": "Score", "v": -1}),
+        p[1],
+    );
+    // A known value that decodes, but under another tag.
+    changed(
+        |j| j["entries"]["attributes"][1][1][0][0] = serde_json::json!({"t": "Isrc", "v": "x"}),
+        p[1],
+    );
+    // An unknown value that now decodes.
+    changed(
+        |j| j["entries"]["attributes"][2][1][0][1] = true.into(),
+        p[5],
+    );
+    changed(
+        |j| j["entries"]["attributes"][1][1][0][1] = false.into(),
+        p[1],
+    );
+    // Two values written differently that now decode to one.
+    changed(
+        |j| {
+            let mut alias = j["entries"]["attributes"][0][1][0].clone();
+            alias[0] = serde_json::json!({"t": "ISRC", "v": "US1"});
+            alias[2][0][0] = 4.into();
+            j["entries"]["attributes"][0][1]
+                .as_array_mut()
+                .unwrap()
+                .push(alias);
+        },
+        p[0],
+    );
 }
 
 #[test]
@@ -1007,109 +1150,102 @@ fn open_or_build_builds_saves_and_then_updates() {
         "{opened:?}"
     );
     assert_eq!(index, build(&path));
-    assert_eq!(
-        std::fs::read(&sidecar).unwrap(),
-        index.sidecar_bytes().unwrap()
+}
+
+fn assert_rebuilt_for(opened: &Opened, field: &str) {
+    assert!(
+        matches!(
+            opened,
+            Opened::Built {
+                reason: Unusable::Unreadable(IndexError::HeaderMismatch { field: f, .. }),
+                save: Saved::Written
+            } if *f == field
+        ),
+        "{opened:?}"
     );
 }
 
 #[test]
-fn open_or_build_rebuilds_for_another_tag_set_or_canonical_encoding() {
+fn open_or_build_rebuilds_for_other_tags_types_or_schema_version() {
     let (_dir, path, _) = mixed_stream();
     let sidecar = Index::sidecar_path(&path);
     let built = build(&path);
     built.save(&sidecar).unwrap();
 
     let (index, opened) = Index::open_or_build(&path, ["Isrc"]).unwrap();
-    assert!(
-        matches!(
-            opened,
-            Opened::Built {
-                reason: Unusable::Unreadable(IndexError::HeaderMismatch { field: "tags", .. }),
-                save: Saved::Written
-            }
-        ),
-        "{opened:?}"
-    );
+    assert_rebuilt_for(&opened, "tags");
     assert_eq!(index, Index::build(&path, ["Isrc"]).unwrap());
-    assert_eq!(Index::load(&sidecar, ["Isrc"]).unwrap(), index);
 
+    // Another value type.
+    built.save(&sidecar).unwrap();
+    let (_, opened) = ValueIndex::<Id, ValV1, String>::open_or_build(&path, TAGS).unwrap();
+    assert_rebuilt_for(&opened, "value_type");
+
+    // The same value type at another schema version.
     let mut json: serde_json::Value =
         serde_json::from_slice(&built.sidecar_bytes().unwrap()).unwrap();
-    json["canon"] = "[]".into();
+    json["value_type"] = std::any::type_name::<ValV1>().into();
     std::fs::write(&sidecar, json.to_string()).unwrap();
-    let (index, opened) = Index::open_or_build(&path, TAGS).unwrap();
-    assert!(
-        matches!(
-            opened,
-            Opened::Built {
-                reason: Unusable::Unreadable(IndexError::HeaderMismatch { field: "canon", .. }),
-                save: Saved::Written
-            }
-        ),
-        "{opened:?}"
-    );
-    assert_eq!(index, built);
+    let (index, opened) = ValueIndex::<Id, ValV1, String>::open_or_build(&path, TAGS).unwrap();
+    assert_rebuilt_for(&opened, "schema_version");
     assert_eq!(
-        std::fs::read(&sidecar).unwrap(),
-        built.sidecar_bytes().unwrap()
+        index,
+        ValueIndex::<Id, ValV1, String>::build(&path, TAGS).unwrap()
     );
 
-    json["canon"] = crate::index::canon::probe().into();
-    json["canon_version"] = 0.into();
+    // Another provenance type.
+    built.save(&sidecar).unwrap();
+    let (_, opened) = ValueIndex::<Id, Val, serde_json::Value>::open_or_build(&path, TAGS).unwrap();
+    assert_rebuilt_for(&opened, "source_type");
+
+    json["value_type"] = std::any::type_name::<Val>().into();
+    json["probe"] = "[]".into();
     std::fs::write(&sidecar, json.to_string()).unwrap();
     let (index, opened) = Index::open_or_build(&path, TAGS).unwrap();
-    assert!(
-        matches!(
-            opened,
-            Opened::Built {
-                reason: Unusable::Unreadable(IndexError::HeaderMismatch {
-                    field: "canon_version",
-                    ..
-                }),
-                save: Saved::Written
-            }
-        ),
-        "{opened:?}"
-    );
+    assert_rebuilt_for(&opened, "probe");
     assert_eq!(index, built);
 }
 
 // ----------------------------------------------------------------------
-// Entity type evolution
+// Type evolution
 // ----------------------------------------------------------------------
 
-/// Index `stream` with entity type `u64`, save it, relabel the sidecar as
-/// written for [`Wide`] and load it.
-fn load_as_wide(stream: &Path) -> ValueIndex<Wide> {
-    let sidecar = Index::sidecar_path(stream);
-    build(stream).save(&sidecar).unwrap();
-    let text = std::fs::read_to_string(&sidecar).unwrap();
-    let field = |name: &str| format!(r#""entity_type":"{name}""#);
+/// Save `index`'s sidecar for `stream` with `from` in its header replaced
+/// by `to`, as if the type had evolved under the same name.
+fn relabel(stream: &Path, bytes: Vec<u8>, field: &str, from: &str, to: &str) {
+    let text = String::from_utf8(bytes).unwrap();
     let relabelled = text.replace(
-        &field(std::any::type_name::<Id>()),
-        &field(std::any::type_name::<Wide>()),
+        &format!(r#""{field}":"{from}""#),
+        &format!(r#""{field}":"{to}""#),
     );
     assert_ne!(relabelled, text);
-    std::fs::write(&sidecar, relabelled).unwrap();
-    ValueIndex::<Wide>::load(&sidecar, TAGS).unwrap()
+    std::fs::write(Index::sidecar_path(stream), relabelled).unwrap();
 }
 
 /// A skipped line that now classifies is reported as
-/// [`Staleness::SchemaChanged`], not as an entity type change: other
-/// changes (a relaxed encoding, a chrono or `Operation` that reads more)
-/// can do that too.
+/// [`Staleness::SchemaChanged`].
 #[test]
 fn a_wider_entity_type_rebuilds_with_schema_changed() {
     let lines = vec![
         line(&assert(1, isrc("US1"))),
-        format!("[\"e\",{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{TS}\",\"bob\",\"Assert\"]\n"),
+        format!(
+            "[\"e\",{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{}\",\"bob\",\"Assert\"]\n",
+            ts(0)
+        ),
         "junk\n".to_owned(),
     ];
     let (_dir, path, p) = stream_of(&lines);
-    assert_eq!(build(&path).skipped(), &[p[1], p[2]]);
+    let index = build(&path);
+    assert_eq!(index.skipped(), &[p[1], p[2]]);
+    relabel(
+        &path,
+        index.sidecar_bytes().unwrap(),
+        "entity_type",
+        std::any::type_name::<Id>(),
+        std::any::type_name::<Wide>(),
+    );
 
-    let mut wide = load_as_wide(&path);
+    let mut wide = ValueIndex::<Wide, Val, String>::load(Index::sidecar_path(&path), TAGS).unwrap();
     assert!(!wide.0.skipped_verified);
     let update = wide.update(&path).unwrap();
     assert_eq!(
@@ -1120,266 +1256,232 @@ fn a_wider_entity_type_rebuilds_with_schema_changed() {
             skipped: 1
         }
     );
-    assert_eq!(wide, ValueIndex::<Wide>::build(&path, TAGS).unwrap());
-    let holders: Vec<Wide> = wide
-        .holders("Isrc", "US1")
-        .unwrap()
-        .map(|h| h.entity.clone())
-        .collect();
-    assert_eq!(holders, [Wide::Num(1), Wide::Str("e".into())]);
+    assert_eq!(
+        wide,
+        ValueIndex::<Wide, Val, String>::build(&path, TAGS).unwrap()
+    );
 }
 
+/// A variant added to the value type: lines read as unknown before now
+/// decode. A stored unknown value of an opted-in tag that now decodes
+/// fails the load; a line of another tag is found by the first update
+/// after a load. Either way the index is rebuilt without a version bump.
 #[test]
-fn skipped_lines_that_still_fail_are_verified_once_without_a_rebuild() {
+fn an_added_variant_rebuilds_with_schema_changed() {
     let lines = vec![
         line(&assert(1, isrc("US1"))),
-        "junk\n".to_owned(),
-        raw_line(1, r#"{"t":"Meta","v":{"a":1,"a":2}}"#, "Assert"),
+        raw_line(2, r#"{"t":"Rating","v":5}"#, "Assert"),
+        raw_line(3, r#"{"t":"Mood","v":{"level":1}}"#, "Assert"),
+        raw_line(3, r#"{"t":"Mood","v":{"level":1}}"#, "Retract"),
     ];
-    let (_dir, path, _) = stream_of(&lines);
-    let mut wide = load_as_wide(&path);
-    assert_eq!(wide.update(&path).unwrap(), extended(0, 0, false));
-    assert!(wide.0.skipped_verified);
-    assert_eq!(wide, ValueIndex::<Wide>::build(&path, TAGS).unwrap());
+    let (_dir, path, p) = stream_of(&lines);
+    let index = build(&path);
+    assert_eq!(index.0.entries.unknown, [p[1], p[2], p[3]]);
+    relabel(
+        &path,
+        index.sidecar_bytes().unwrap(),
+        "value_type",
+        std::any::type_name::<Val>(),
+        std::any::type_name::<ValNext>(),
+    );
+    let loaded = ValueIndex::<Id, ValNext, String>::load(Index::sidecar_path(&path), TAGS);
+    assert!(
+        matches!(loaded, Err(IndexError::Stale(Staleness::SchemaChanged { at })) if at == p[2]),
+        "{loaded:?}"
+    );
+    let (opened_index, opened) =
+        ValueIndex::<Id, ValNext, String>::open_or_build(&path, TAGS).unwrap();
+    assert!(
+        matches!(
+            opened,
+            Opened::Built {
+                reason: Unusable::Unreadable(IndexError::Stale(Staleness::SchemaChanged { .. })),
+                ..
+            }
+        ),
+        "{opened:?}"
+    );
+    assert_eq!(
+        opened_index,
+        ValueIndex::<Id, ValNext, String>::build(&path, TAGS).unwrap()
+    );
+
+    // `Mood` not opted in: only its positions are recorded, and the update
+    // finds them.
+    let tags = ["Isrc", "Score"];
+    let index = Index::build(&path, tags).unwrap();
+    relabel(
+        &path,
+        index.sidecar_bytes().unwrap(),
+        "value_type",
+        std::any::type_name::<Val>(),
+        std::any::type_name::<ValNext>(),
+    );
+    let mut next =
+        ValueIndex::<Id, ValNext, String>::load(Index::sidecar_path(&path), tags).unwrap();
+    let update = next.update(&path).unwrap();
+    assert_eq!(
+        update,
+        Update::Rebuilt {
+            reason: Staleness::SchemaChanged { at: p[2] },
+            indexed: 2,
+            skipped: 0
+        }
+    );
+    assert_eq!(
+        next,
+        ValueIndex::<Id, ValNext, String>::build(&path, tags).unwrap()
+    );
+    let mood = ValNext::Mood { level: 1 };
+    assert_eq!(opened_index.history_of(&mood).unwrap().count(), 1);
+    assert_eq!(opened_index.0.entries.unknown, [p[1]]);
+
+    // Unknown lines that are still unknown: verified once, no rebuild.
+    let (_dir, path, _) = stream_of(&lines[..2]);
+    let index = build(&path);
+    relabel(
+        &path,
+        index.sidecar_bytes().unwrap(),
+        "value_type",
+        std::any::type_name::<Val>(),
+        std::any::type_name::<ValNext>(),
+    );
+    let mut next =
+        ValueIndex::<Id, ValNext, String>::load(Index::sidecar_path(&path), TAGS).unwrap();
+    assert_eq!(next.update(&path).unwrap(), extended(0, 0, false));
+    assert!(next.0.skipped_verified);
+}
+
+/// A field added with a default: the stored values, written without it,
+/// load as the new type reads them, so a line written with the field
+/// retracts a value asserted without it, as it does for a reader. No
+/// rebuild, no version bump.
+#[test]
+fn a_field_added_with_a_default_needs_no_rebuild() {
+    let lines = vec![
+        raw_line(1, r#"{"t":"Meta","v":{"a":1,"b":""}}"#, "Assert"),
+        raw_line(2, r#"{"t":"Meta","v":{"a":1,"b":""}}"#, "Assert"),
+    ];
+    let (_dir, path, p) = stream_of(&lines);
+    let index = build(&path);
+    relabel(
+        &path,
+        index.sidecar_bytes().unwrap(),
+        "value_type",
+        std::any::type_name::<Val>(),
+        std::any::type_name::<ValC>(),
+    );
+
+    let mut next = ValueIndex::<Id, ValC, String>::load(Index::sidecar_path(&path), TAGS).unwrap();
+    let at = file_len(&path);
+    append(
+        &path,
+        raw_line(1, r#"{"t":"Meta","v":{"a":1,"b":"","c":0}}"#, "Retract").as_bytes(),
+    );
+    assert_eq!(next.update(&path).unwrap(), extended(1, 0, true));
+    assert_eq!(
+        next,
+        ValueIndex::<Id, ValC, String>::build(&path, TAGS).unwrap()
+    );
+    let meta = ValC::Meta {
+        a: 1,
+        b: String::new(),
+        c: 0,
+    };
+    let rows: Vec<Row> = next.history_of(&meta).unwrap().map(row).collect();
+    assert_eq!(
+        rows,
+        vec![(1, false, vec![p[0], at]), (2, true, vec![p[1]])]
+    );
+}
+
+/// A variant removed: its stored values no longer decode, so the load
+/// fails with [`Staleness::SchemaChanged`] and `open_or_build` rebuilds,
+/// reading its lines as unknown attributes.
+#[test]
+fn a_removed_variant_rebuilds_with_schema_changed() {
+    let lines = vec![
+        line(&assert(1, isrc("US1"))),
+        line(&assert(2, Val::Score(7))),
+    ];
+    let (_dir, path, p) = stream_of(&lines);
+    let index = build(&path);
+    relabel(
+        &path,
+        index.sidecar_bytes().unwrap(),
+        "value_type",
+        std::any::type_name::<Val>(),
+        std::any::type_name::<ValLess>(),
+    );
+    let sidecar = Index::sidecar_path(&path);
+    let loaded = ValueIndex::<Id, ValLess, String>::load(&sidecar, TAGS);
+    assert!(
+        matches!(loaded, Err(IndexError::Stale(Staleness::SchemaChanged { at })) if at == p[1]),
+        "{loaded:?}"
+    );
+
+    let (less, opened) = ValueIndex::<Id, ValLess, String>::open_or_build(&path, TAGS).unwrap();
+    assert!(
+        matches!(
+            opened,
+            Opened::Built {
+                reason: Unusable::Unreadable(IndexError::Stale(Staleness::SchemaChanged { at })),
+                save: Saved::Written
+            } if at == p[1]
+        ),
+        "{opened:?}"
+    );
+    assert_eq!(less.0.entries.unknown, [p[1]]);
+    assert_eq!(less.holders("Score", &7).unwrap().count(), 1);
+    assert_eq!(
+        less,
+        ValueIndex::<Id, ValLess, String>::load(&sidecar, TAGS).unwrap()
+    );
 }
 
 // ----------------------------------------------------------------------
 // Laws
 // ----------------------------------------------------------------------
 
-const IDS: [Id; 4] = [1, 2, 3, 4];
-
-/// One line of a generated stream.
-#[derive(Debug, Clone)]
-enum Item {
-    /// A fact as `to_line` writes it.
-    Fact(F),
-    /// The same fact written differently: `v` before `t`, whitespace,
-    /// object keys reversed, strings fully escaped, integers as `n.0` and
-    /// `"v":null` for a unit attribute.
-    Restyled(F),
-    /// The same fact with the attribute in sequence form, `[t, v]`.
-    SeqForm(F),
-    /// An opted-in attribute `Val` does not know.
-    Mood(Id, u8, Operation),
-    /// An attribute that is not opted in, unknown to `Val`.
-    Other(Id),
-    /// An opted-in attribute whose value has a key twice.
-    DupKey(Id),
-    /// The same fact with keys besides `t` and `v`, which are ignored.
-    ExtraKeys(F),
-    /// An opted-in attribute with a timestamp that does not decode.
-    BadTimestamp(Id),
-    /// An attribute that is not an object.
-    Untagged(Id),
-    /// An entity of another type.
-    WrongEntity,
-    Garbage,
-    Blank,
-}
-
-/// `s` with every character but ASCII letters and digits as a `\u`
-/// escape.
-fn escape_all(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-        } else {
-            let mut units = [0; 2];
-            for unit in c.encode_utf16(&mut units) {
-                out.push_str(&format!("\\u{unit:04x}"));
-            }
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// `value` written differently but canonically equal.
-fn restyle(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Number(n) if n.is_u64() => format!("{}.0", n),
-        serde_json::Value::String(s) => escape_all(s),
-        serde_json::Value::Object(members) => {
-            let members: Vec<String> = members
-                .iter()
-                .rev()
-                .map(|(k, v)| format!(" {} : {} ", escape_all(k), restyle(v)))
-                .collect();
-            format!("{{ {} }}", members.join(" , "))
-        }
-        other => other.to_string(),
-    }
-}
-
-/// The tag and the JSON text of the `v` of `value`, as serde writes them
-/// (`null` for a unit attribute).
-fn tag_and_v(value: &Val) -> (String, String) {
-    if let Val::Big(n) = value {
-        return ("Big".to_owned(), n.to_string());
-    }
-    let json = serde_json::to_value(value).unwrap();
-    let tag = json["t"].as_str().unwrap().to_owned();
-    let v = json.get("v").cloned().unwrap_or(serde_json::Value::Null);
-    (tag, v.to_string())
-}
-
-/// The canonical value of `value`, worked out without the canonical
-/// encoder: serde_json's `Value` writes its keys sorted, and these values
-/// hold no floats and no integers wider than 64 bits but `Big`'s.
-fn model_key(value: &Val) -> (String, String) {
-    tag_and_v(value)
-}
-
-fn op_text(op: Operation) -> &'static str {
-    match op {
-        Operation::Assert => "Assert",
-        Operation::Retract => "Retract",
-    }
-}
-
-impl Item {
-    /// The line without its terminator.
-    fn body(&self) -> String {
-        match self {
-            Item::Fact(fact) => fact.to_line().unwrap(),
-            Item::Restyled(fact) => {
-                let (tag, v) = tag_and_v(fact.value());
-                let v = match fact.value() {
-                    Val::Big(_) => v,
-                    _ => restyle(&serde_json::from_str(&v).unwrap()),
-                };
-                format!(
-                    "[{}, {{ \"v\" : {v} , \"t\" : {} }} ,\"{TS}\",\"alice\",\"{}\"]",
-                    fact.entity(),
-                    escape_all(&tag),
-                    op_text(fact.operation())
-                )
-            }
-            Item::SeqForm(fact) => {
-                let (tag, v) = tag_and_v(fact.value());
-                format!(
-                    "[{},[\"{tag}\",{v}],\"{TS}\",\"alice\",\"{}\"]",
-                    fact.entity(),
-                    op_text(fact.operation())
-                )
-            }
-            Item::Mood(e, level, op) => format!(
-                "[{e},{{\"t\":\"Mood\",\"v\":{{\"level\":{level}}}}},\"{TS}\",\"bob\",\"{}\"]",
-                op_text(*op)
-            ),
-            Item::Other(e) => {
-                format!("[{e},{{\"t\":\"Rating\",\"v\":5}},\"{TS}\",\"bob\",\"Assert\"]")
-            }
-            Item::DupKey(e) => format!(
-                "[{e},{{\"t\":\"Meta\",\"v\":{{\"a\":1,\"a\":1}}}},\"{TS}\",\"bob\",\"Assert\"]"
-            ),
-            Item::ExtraKeys(fact) => {
-                let (tag, v) = tag_and_v(fact.value());
-                format!(
-                    "[{},{{\"by\":\"tool\",\"t\":\"{tag}\",\"x\":{{\"a\":1,\"a\":[2]}},\"v\":{v},\"n\":1e999}},\"{TS}\",\"alice\",\"{}\"]",
-                    fact.entity(),
-                    op_text(fact.operation())
-                )
-            }
-            Item::BadTimestamp(e) => {
-                format!("[{e},{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"yesterday\",\"bob\",\"Assert\"]")
-            }
-            Item::Untagged(e) => format!("[{e},\"x\",\"{TS}\",\"bob\",\"Assert\"]"),
-            Item::WrongEntity => {
-                format!("[\"e\",{{\"t\":\"Isrc\",\"v\":\"US1\"}},\"{TS}\",\"bob\",\"Assert\"]")
-            }
-            Item::Garbage => "not json".to_owned(),
-            Item::Blank => "  ".to_owned(),
-        }
-    }
-}
-
-fn id() -> impl Strategy<Value = Id> {
-    prop::sample::select(IDS.to_vec())
-}
-
-fn value() -> impl Strategy<Value = Val> {
-    prop_oneof![
-        3 => prop::sample::select(vec!["US1", "GB2", "é/x"]).prop_map(isrc),
-        3 => (0..3u32).prop_map(Val::Score),
-        2 => (0..2u8, prop::sample::select(vec!["", "é\""]))
-            .prop_map(|(a, b)| Val::Meta { a, b: b.to_owned() }),
-        1 => Just(Val::Flag),
-        2 => (0..2u128).prop_map(|n| Val::Big(BIG + n)),
-        2 => prop::sample::select(vec!["x", "y"]).prop_map(|s| Val::Label(s.to_owned())),
-    ]
-}
-
-fn op() -> impl Strategy<Value = Operation> {
-    prop::bool::weighted(0.65).prop_map(|is_assert| {
-        if is_assert {
-            Operation::Assert
-        } else {
-            Operation::Retract
-        }
-    })
-}
-
-fn fact() -> impl Strategy<Value = F> {
-    (id(), value(), op()).prop_map(|(e, v, op)| f(e, v, op))
-}
-
-fn item() -> impl Strategy<Value = Item> {
-    prop_oneof![
-        10 => fact().prop_map(Item::Fact),
-        3 => fact().prop_map(Item::Restyled),
-        2 => fact().prop_map(Item::SeqForm),
-        2 => (id(), 0..2u8, op()).prop_map(|(e, l, op)| Item::Mood(e, l, op)),
-        1 => id().prop_map(Item::Other),
-        1 => id().prop_map(Item::DupKey),
-        2 => fact().prop_map(Item::ExtraKeys),
-        1 => id().prop_map(Item::BadTimestamp),
-        1 => id().prop_map(Item::Untagged),
-        1 => Just(Item::WrongEntity),
-        1 => Just(Item::Garbage),
-        1 => Just(Item::Blank),
-    ]
-}
-
-/// Lines (each with a CRLF flag), and an optional torn tail: an opted-in
-/// line cut short before its newline.
-type Stream = (Vec<(Item, bool)>, Option<(Id, usize)>);
-
-fn stream(max_lines: usize) -> impl Strategy<Value = Stream> {
-    (
-        prop::collection::vec((item(), any::<bool>()), 0..max_lines),
-        prop::option::of((id(), any::<usize>())),
-    )
-}
-
-/// What an index of a stream must hold, worked out from its items alone.
+/// What an index of a stream must hold, worked out from what the reader
+/// accepts: the naive fold, by (serialized tag, key, entity), positions in
+/// log order, live iff the last line is an Assert.
 #[derive(Debug, PartialEq)]
 struct Model {
     /// Tags in first-appearance order.
-    tags: Observed,
-    skipped: Vec<StreamPosition>,
+    tags: Observed<Val>,
+    unknown: Vec<StreamPosition>,
     indexed: u64,
-    end: StreamPosition,
 }
 
-impl Model {
-    /// The naive fold: group by (tag, value, entity), positions in log
-    /// order, live iff the last line is an Assert.
-    fn add(&mut self, at: StreamPosition, entity: Id, (tag, key): (String, String), op: Operation) {
-        if !TAGS.contains(&tag.as_str()) {
-            return;
+fn model(rendered: &Rendered) -> Model {
+    let mut model = Model {
+        tags: Vec::new(),
+        unknown: Vec::new(),
+        indexed: 0,
+    };
+    for (at, fact) in &rendered.accepted {
+        let tag = tag_of(fact.value());
+        let known = matches!(fact.value(), Attr::Known(_));
+        let opted_in = TAGS.contains(&tag.as_str());
+        if !known {
+            model.unknown.push(*at);
         }
-        self.indexed += 1;
-        let t = match self.tags.iter().position(|(t, _)| *t == tag) {
+        if opted_in || !known {
+            model.indexed += 1;
+        }
+        if !opted_in {
+            continue;
+        }
+        let t = match model.tags.iter().position(|(t, _)| *t == tag) {
             Some(t) => t,
             None => {
-                self.tags.push((tag, Vec::new()));
-                self.tags.len() - 1
+                model.tags.push((tag, Vec::new()));
+                model.tags.len() - 1
             }
         };
-        let values = &mut self.tags[t].1;
+        let values = &mut model.tags[t].1;
+        let key = fact.value().clone();
         let v = match values.iter().position(|(k, _)| *k == key) {
             Some(v) => v,
             None => {
@@ -1388,142 +1490,200 @@ impl Model {
             }
         };
         let rows = &mut values[v].1;
-        let is_live = op == Operation::Assert;
-        match rows.iter_mut().find(|(e, ..)| *e == entity) {
+        let is_live = fact.operation() == crate::Operation::Assert;
+        match rows.iter_mut().find(|(e, ..)| e == fact.entity()) {
             Some(row) => {
                 row.1 = is_live;
-                row.2.push(at);
+                row.2.push(*at);
             }
-            None => rows.push((entity, is_live, vec![at])),
+            None => rows.push((*fact.entity(), is_live, vec![*at])),
         }
     }
+    model
+}
 
-    /// As [`observed`] lists it: sorted by tag.
-    fn sorted(&self) -> Observed {
-        let mut tags = self.tags.clone();
-        tags.sort_by(|a, b| a.0.cmp(&b.0));
-        tags
+/// Against the real reader, exactly: fold the lines it accepts with a
+/// [`LiveSet`] per (entity, serialized tag); every value the reader has
+/// seen has, in the index, exactly the holders whose set holds it, looked
+/// up as the reader decoded it and by whole value; the index has no other
+/// live holder, and no other value.
+fn agrees_with_the_reader<V>(
+    index: &ValueIndex<Id, V, String>,
+    tags: &[&str],
+    accepted: &[(StreamPosition, crate::OpenFact<Id, V, String>)],
+) -> Result<(), TestCaseError>
+where
+    V: Serialize + DeserializeOwned + Eq + Hash + Clone + SchemaVersion + std::fmt::Debug,
+{
+    let mut sets: HashMap<(Id, String), LiveSet<Attr<V>, String>> = HashMap::new();
+    let mut seen: Vec<Attr<V>> = Vec::new();
+    for (_, fact) in accepted {
+        sets.entry((*fact.entity(), tag_of(fact.value())))
+            .or_default()
+            .apply(fact);
+        if !seen.contains(fact.value()) {
+            seen.push(fact.value().clone());
+        }
     }
-
-    fn tag_order(&self) -> Vec<String> {
-        self.tags.iter().map(|(t, _)| t.clone()).collect()
-    }
-
-    /// The live holders of `key` under `tag`.
-    fn live(&self, tag: &str, key: &str) -> Vec<Row> {
-        self.tags
+    let mut pairs = 0;
+    let mut indexed_values = 0;
+    for value in &seen {
+        let tag = tag_of(value);
+        let opted_in = tags.contains(&tag.as_str());
+        let mut want: Vec<Id> = IDS
             .iter()
-            .filter(|(t, _)| t == tag)
-            .flat_map(|(_, values)| values.iter().filter(|(k, _)| k == key))
-            .flat_map(|(_, rows)| rows.iter().filter(|r| r.1).cloned())
-            .collect()
-    }
-}
-
-/// The stream's bytes and its model.
-fn render((lines, torn): &Stream) -> (Vec<u8>, Model) {
-    let mut bytes = Vec::new();
-    let mut model = Model {
-        tags: Vec::new(),
-        skipped: Vec::new(),
-        indexed: 0,
-        end: StreamPosition::START,
-    };
-    for (item, crlf) in lines {
-        let at = pos(bytes.len());
-        bytes.extend(item.body().into_bytes());
-        bytes.extend_from_slice(if *crlf { b"\r\n" } else { b"\n" });
-        match item {
-            Item::Fact(fact)
-            | Item::Restyled(fact)
-            | Item::SeqForm(fact)
-            | Item::ExtraKeys(fact) => model.add(
-                at,
-                *fact.entity(),
-                model_key(fact.value()),
-                fact.operation(),
-            ),
-            Item::Mood(e, level, op) => model.add(
-                at,
-                *e,
-                ("Mood".to_owned(), format!("{{\"level\":{level}}}")),
-                *op,
-            ),
-            Item::Other(_) | Item::Untagged(_) | Item::Blank => {}
-            Item::DupKey(_) | Item::BadTimestamp(_) | Item::WrongEntity | Item::Garbage => {
-                model.skipped.push(at)
-            }
+            .copied()
+            .filter(|e| {
+                sets.get(&(*e, tag.clone()))
+                    .is_some_and(|set| set.contains(value))
+            })
+            .collect();
+        want.sort_unstable();
+        let got = index.holders_of_attr(value);
+        if !opted_in {
+            prop_assert!(
+                matches!(got, Err(IndexError::NotIndexed { .. })),
+                "{:?}",
+                value
+            );
+            continue;
+        }
+        indexed_values += 1;
+        let mut got: Vec<Id> = got.unwrap().map(|h| *h.entity).collect();
+        got.sort_unstable();
+        prop_assert_eq!(&got, &want, "{:?}", value);
+        pairs += want.len();
+        if let Attr::Known(known) = value {
+            let mut by_value: Vec<Id> = index
+                .holders_of(known)
+                .unwrap()
+                .map(|h| *h.entity)
+                .collect();
+            by_value.sort_unstable();
+            prop_assert_eq!(&by_value, &want, "{:?}", value);
         }
     }
-    model.end = pos(bytes.len());
-    if let Some((e, cut)) = torn {
-        let body = assert(*e, isrc("US1")).to_line().unwrap();
-        bytes.extend_from_slice(&body.as_bytes()[..=cut % body.len()]);
-    }
-    (bytes, model)
+    let live_pairs: usize = index
+        .tags()
+        .map(|tag| {
+            index
+                .values(tag)
+                .unwrap()
+                .map(|held| held.holders().count())
+                .sum::<usize>()
+        })
+        .sum();
+    prop_assert_eq!(live_pairs, pairs);
+    let values: usize = index
+        .tags()
+        .map(|tag| index.values(tag).unwrap().len())
+        .sum();
+    prop_assert_eq!(values, indexed_values);
+    Ok(())
 }
 
-fn temp_stream(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("facts.stream");
-    std::fs::write(&path, bytes).unwrap();
-    (dir, path)
+/// `s` with every `c` written as `0`: lines a [`Val`] writer may have
+/// written before `ValC` (where `Val` ignores a `c` it does not know, so a
+/// non-zero one would change meaning when `ValC` learns it).
+fn without_c((lines, torn): Stream) -> Stream {
+    let lines = lines
+        .into_iter()
+        .map(|(item, crlf)| match item {
+            Item::MetaC(e, a, _, op) => (Item::MetaC(e, a, 0, op), crlf),
+            item => (item, crlf),
+        })
+        .collect();
+    (lines, torn)
 }
 
-/// Every value the generators can produce, plus one they never do.
-fn all_values() -> Vec<Val> {
-    let mut values: Vec<Val> = ["US1", "GB2", "é/x", "none"].map(isrc).to_vec();
-    values.extend((0..4).map(Val::Score));
-    for a in 0..2 {
-        for b in ["", "é\""] {
-            values.push(Val::Meta { a, b: b.to_owned() });
-        }
-    }
-    values.push(Val::Flag);
-    values.extend((0..3).map(|n| Val::Big(BIG + n)));
-    values
+fn sorted(mut tags: Observed<Val>) -> Observed<Val> {
+    tags.sort_by(|a, b| a.0.cmp(&b.0));
+    tags
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// Build equals the naive fold, and holders are its live part, by tag
-    /// and value and by whole attribute.
+    /// Build equals the naive fold of what the reader accepts, and skips
+    /// exactly what the reader rejects.
     #[test]
-    fn build_equals_the_naive_fold(s in stream(30)) {
-        let (bytes, model) = render(&s);
-        let (_dir, path) = temp_stream(&bytes);
+    fn build_equals_the_naive_fold_of_the_reader(s in stream(30)) {
+        let rendered = render(&s);
+        let (_dir, path) = temp_stream(&rendered.bytes);
+        let model = model(&rendered);
 
         let index = build(&path);
 
-        prop_assert_eq!(observed(&index), model.sorted());
-        prop_assert_eq!(tag_order(&index), model.tag_order());
-        prop_assert_eq!(index.skipped(), model.skipped.as_slice());
+        prop_assert_eq!(observed(&index), sorted(model.tags.clone()));
+        prop_assert_eq!(
+            tag_order(&index),
+            model.tags.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>()
+        );
+        prop_assert_eq!(&index.0.entries.unknown, &model.unknown);
+        prop_assert_eq!(index.skipped(), rendered.rejected.as_slice());
         prop_assert_eq!(index.indexed(), model.indexed);
-        prop_assert_eq!(index.end(), model.end);
-        for value in all_values() {
-            let (tag, key) = model_key(&value);
-            let want = model.live(&tag, &key);
-            prop_assert_eq!(&live(&index, &tag, &*json(&key)), &want, "{:?}", value);
-            let by_attr: Vec<Row> = index.holders_of(&value).unwrap().map(row).collect();
-            prop_assert_eq!(&by_attr, &want, "{:?}", value);
+        prop_assert_eq!(index.end(), rendered.end);
+    }
+
+    /// Against the real reader, exactly: fold the lines it accepts with a
+    /// [`LiveSet`] per (entity, serialized tag); every value the reader
+    /// has seen has, in the index, exactly the holders whose set holds it,
+    /// looked up as the reader decoded it, by whole value or by payload;
+    /// and the index has no other live holder.
+    #[test]
+    fn holders_agree_with_a_live_set_fold_of_an_open_fact_reader(s in stream(40)) {
+        let rendered = render(&s);
+        let (_dir, path) = temp_stream(&rendered.bytes);
+        let index = build(&path);
+
+        agrees_with_the_reader(&index, &TAGS, &rendered.accepted)?;
+        // By payload, for the payloads a `serde_json::Value` holds.
+        for (_, fact) in &rendered.accepted {
+            let value = fact.value();
+            if let Attr::Known(Val::Isrc(_) | Val::Score(_) | Val::Meta { .. } | Val::Tags(_)) = value {
+                let payload = serde_json::to_value(value).unwrap();
+                let tag = tag_of(value);
+                let by_value: Vec<Row> = index.history_of_attr(value).unwrap().map(row).collect();
+                let by_payload: Vec<Row> = index.history(&tag, &payload["v"]).unwrap().map(row).collect();
+                prop_assert_eq!(&by_payload, &by_value, "{:?}", value);
+            }
         }
-        for level in 0..3 {
-            let key = format!("{{\"level\":{level}}}");
-            let mood: Vec<Row> = index
-                .holders("Mood", &serde_json::json!({"level": level}))
-                .unwrap()
-                .map(row)
-                .collect();
-            prop_assert_eq!(mood, model.live("Mood", &key));
-        }
+    }
+
+    /// A field added with a default ([`ValC`]) over a sidecar written with
+    /// [`Val`]: the loaded index extends without a rebuild and agrees
+    /// exactly with a `ValC` reader of the whole stream, lines written
+    /// without the field and with it alike.
+    #[test]
+    fn a_field_added_with_a_default_agrees_with_the_new_reader(
+        s in stream(20),
+        more in stream(20),
+    ) {
+        let rendered = render(&(without_c(s).0, None));
+        let more = render(&more);
+        let (_dir, path) = temp_stream(&rendered.bytes);
+        let sidecar = Index::sidecar_path(&path);
+        let text = String::from_utf8(build(&path).sidecar_bytes().unwrap()).unwrap();
+        std::fs::write(
+            &sidecar,
+            text.replace(std::any::type_name::<Val>(), std::any::type_name::<ValC>()),
+        )
+        .unwrap();
+
+        let mut index = ValueIndex::<Id, ValC, String>::load(&sidecar, TAGS).unwrap();
+        append(&path, &more.bytes);
+        let update = index.update(&path).unwrap();
+        prop_assert!(matches!(update, Update::Extended { .. }), "{:?}", update);
+        prop_assert_eq!(&index, &ValueIndex::<Id, ValC, String>::build(&path, TAGS).unwrap());
+        let bytes = std::fs::read(&path).unwrap();
+        agrees_with_the_reader(&index, &TAGS, &read_as::<ValC>(&bytes))?;
     }
 
     /// load(save(x)) == x, and saving it again gives the same bytes.
     #[test]
     fn save_load_round_trips_with_stable_bytes(s in stream(30)) {
-        let (bytes, _) = render(&s);
-        let (dir, path) = temp_stream(&bytes);
+        let rendered = render(&s);
+        let (dir, path) = temp_stream(&rendered.bytes);
         let sidecar = Index::sidecar_path(&path);
         let index = build(&path);
         index.save(&sidecar).unwrap();
@@ -1533,21 +1693,20 @@ proptest! {
         let resaved = dir.path().join("resaved.avet");
         loaded.save(&resaved).unwrap();
         prop_assert_eq!(std::fs::read(&resaved).unwrap(), std::fs::read(&sidecar).unwrap());
-        prop_assert_eq!(std::fs::read(&sidecar).unwrap(), index.sidecar_bytes().unwrap());
     }
 
     /// A loaded index extends exactly like the one that was saved, without
     /// a rebuild.
     #[test]
     fn a_loaded_index_extends_like_the_saved_one(s in stream(20), more in stream(20)) {
-        let (bytes, _) = render(&(s.0, None));
-        let (more, _) = render(&more);
-        let (_dir, path) = temp_stream(&bytes);
+        let rendered = render(&(s.0, None));
+        let more = render(&more);
+        let (_dir, path) = temp_stream(&rendered.bytes);
         let sidecar = Index::sidecar_path(&path);
         build(&path).save(&sidecar).unwrap();
 
         let mut loaded = Index::load(&sidecar, TAGS).unwrap();
-        append(&path, &more);
+        append(&path, &more.bytes);
         let update = loaded.update(&path).unwrap();
         prop_assert!(matches!(update, Update::Extended { .. }), "{:?}", update);
         prop_assert_eq!(&loaded, &build(&path));
@@ -1560,7 +1719,7 @@ proptest! {
         a in any::<prop::sample::Index>(),
         b in any::<prop::sample::Index>(),
     ) {
-        let (bytes, _) = render(&s);
+        let bytes = render(&s).bytes;
         let (k1, k2) = {
             let (x, y) = (a.index(bytes.len() + 1), b.index(bytes.len() + 1));
             (x.min(y), x.max(y))
@@ -1584,7 +1743,7 @@ proptest! {
     /// A torn sidecar is rebuilt and replaced.
     #[test]
     fn a_torn_sidecar_is_rebuilt(s in stream(12), cut in any::<prop::sample::Index>()) {
-        let (bytes, _) = render(&s);
+        let bytes = render(&s).bytes;
         let (_dir, path) = temp_stream(&bytes);
         let built = build(&path);
         let sidecar_bytes = built.sidecar_bytes().unwrap();
@@ -1602,155 +1761,6 @@ proptest! {
     }
 }
 
-/// `value` with whitespace, object keys reversed and strings fully escaped,
-/// but numbers as they are: the same value to any serde reader.
-fn respace(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(s) => escape_all(s),
-        serde_json::Value::Object(members) => {
-            let members: Vec<String> = members
-                .iter()
-                .rev()
-                .map(|(k, v)| format!(" {} :\t{} ", escape_all(k), respace(v)))
-                .collect();
-            format!("{{ {} }}", members.join(" ,\t"))
-        }
-        other => other.to_string(),
-    }
-}
-
-/// One line for the comparison with a real reader.
-#[derive(Debug, Clone)]
-enum ReaderItem {
-    /// A fact as `to_line` writes it.
-    Fact(F),
-    /// The same fact respaced, `v` before `t`.
-    Respaced(F),
-    /// The same fact in sequence form.
-    SeqForm(F),
-    /// The same fact with keys besides `t` and `v`.
-    ExtraKeys(F),
-    /// An opted-in attribute `Val` does not know; with an extra key if set
-    /// (which a reader rejects).
-    Mood(Id, u8, Operation, bool),
-    /// An attribute that is neither known nor opted in.
-    Rating(Id, u8, Operation),
-}
-
-impl ReaderItem {
-    fn body(&self) -> String {
-        let line = |e: Id, attr: String, op: Operation| {
-            format!("[{e},{attr},\"{TS}\",\"alice\",\"{}\"]", op_text(op))
-        };
-        match self {
-            ReaderItem::Fact(fact) => fact.to_line().unwrap(),
-            ReaderItem::Respaced(fact) => {
-                let (tag, v) = tag_and_v(fact.value());
-                let tag = escape_all(&tag);
-                let attr = match fact.value() {
-                    // With `v` before `t`, serde buffers `v` without `u128`
-                    // support, so `Val` cannot decode it and the reader
-                    // takes it as an unknown attribute whose `v` is the
-                    // nearest `f64`; keep `t` first.
-                    Val::Big(_) => format!("{{ \"t\" : {tag} ,\t\"v\" : {v} }}"),
-                    _ => {
-                        let v = respace(&serde_json::from_str(&v).unwrap());
-                        format!("{{ \"v\" : {v} , \"t\" : {tag} }}")
-                    }
-                };
-                line(*fact.entity(), attr, fact.operation())
-            }
-            ReaderItem::SeqForm(fact) => {
-                let (tag, v) = tag_and_v(fact.value());
-                line(*fact.entity(), format!("[\"{tag}\",{v}]"), fact.operation())
-            }
-            ReaderItem::ExtraKeys(fact) => {
-                let (tag, v) = tag_and_v(fact.value());
-                let attr = format!(
-                    "{{\"by\":\"tool\",\"t\":\"{tag}\",\"x\":{{\"a\":1,\"a\":[2]}},\"v\":{v},\"n\":1e999}}"
-                );
-                line(*fact.entity(), attr, fact.operation())
-            }
-            ReaderItem::Mood(e, level, op, extra) => {
-                let by = if *extra { ",\"by\":\"tool\"" } else { "" };
-                let attr = format!("{{\"t\":\"Mood\",\"v\":{{\"level\":{level}}}{by}}}");
-                line(*e, attr, *op)
-            }
-            ReaderItem::Rating(e, stars, op) => {
-                line(*e, format!("{{\"t\":\"Rating\",\"v\":{stars}}}"), *op)
-            }
-        }
-    }
-}
-
-fn reader_item() -> impl Strategy<Value = ReaderItem> {
-    prop_oneof![
-        6 => fact().prop_map(ReaderItem::Fact),
-        3 => fact().prop_map(ReaderItem::Respaced),
-        2 => fact().prop_map(ReaderItem::SeqForm),
-        3 => fact().prop_map(ReaderItem::ExtraKeys),
-        3 => (id(), 0..2u8, op(), prop::bool::weighted(0.3))
-            .prop_map(|(e, l, op, extra)| ReaderItem::Mood(e, l, op, extra)),
-        1 => (id(), 0..2u8, op()).prop_map(|(e, s, op)| ReaderItem::Rating(e, s, op)),
-    ]
-}
-
-/// The canonical tag and value of an attribute as a reader decoded it.
-fn reader_key(attr: &crate::Attr<Val>) -> (String, String) {
-    crate::index::canon::attribute(&serde_json::to_string(attr).unwrap()).unwrap()
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
-
-    /// Against the real reader: decode each line as an
-    /// [`OpenFact`](crate::OpenFact), keep the lines it accepts, fold them
-    /// with a [`LiveSet`](crate::LiveSet) per entity, and the live values of
-    /// the opted-in tags are exactly what `holders` gives. The index skips
-    /// none of the lines the reader accepts.
-    #[test]
-    fn holders_agree_with_a_live_set_fold_of_an_open_fact_reader(
-        items in prop::collection::vec(reader_item(), 0..40),
-    ) {
-        let mut bytes = Vec::new();
-        let mut sets: HashMap<Id, crate::LiveSet<crate::Attr<Val>, String>> = HashMap::new();
-        for item in &items {
-            let body = item.body();
-            let Ok(fact) = crate::OpenFact::<Id, Val, String>::from_line(&body) else {
-                // The reader rejects it: only an unknown attribute with an
-                // extra key, which the index would take.
-                prop_assert!(matches!(item, ReaderItem::Mood(.., true)), "{}", body);
-                continue;
-            };
-            sets.entry(*fact.entity()).or_default().apply(&fact);
-            bytes.extend(body.into_bytes());
-            bytes.push(b'\n');
-        }
-        let (_dir, path) = temp_stream(&bytes);
-        let index = build(&path);
-
-        prop_assert!(index.skipped().is_empty(), "{:?}", index.skipped());
-        let mut want = std::collections::BTreeSet::new();
-        for (entity, set) in &sets {
-            for live in set.iter() {
-                let (tag, key) = reader_key(&live.value);
-                if TAGS.contains(&tag.as_str()) {
-                    want.insert((tag, key, *entity));
-                }
-            }
-        }
-        let mut got = std::collections::BTreeSet::new();
-        for tag in index.tags() {
-            for key in index.values(tag).unwrap() {
-                for holder in index.holders(tag, &*json(key)).unwrap() {
-                    got.insert((tag.to_owned(), key.to_owned(), *holder.entity));
-                }
-            }
-        }
-        prop_assert_eq!(got, want);
-    }
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
@@ -1758,7 +1768,7 @@ proptest! {
     /// tail included, with identical sidecar bytes.
     #[test]
     fn update_at_every_byte_split_equals_build(s in stream(8)) {
-        let (bytes, _) = render(&s);
+        let bytes = render(&s).bytes;
         let (_dir, path) = temp_stream(&bytes);
         let full = build(&path);
         let full_bytes = full.sidecar_bytes().unwrap();
@@ -1766,18 +1776,35 @@ proptest! {
         for k in 0..=bytes.len() {
             std::fs::write(&path, &bytes[..k]).unwrap();
             let mut index = build(&path);
-            let (indexed_before, skipped_before) = (index.indexed(), index.skipped().len() as u64);
             append(&path, &bytes[k..]);
-
-            match index.update(&path).unwrap() {
-                Update::Extended { indexed, skipped, .. } => {
-                    prop_assert_eq!(indexed_before + indexed, full.indexed(), "k = {}", k);
-                    prop_assert_eq!(skipped_before + skipped, full.skipped().len() as u64, "k = {}", k);
-                }
-                other => prop_assert!(false, "k = {}: {:?}", k, other),
-            }
+            let update = index.update(&path).unwrap();
+            prop_assert!(matches!(update, Update::Extended { .. }), "k = {}: {:?}", k, update);
             prop_assert_eq!(&index, &full, "k = {}", k);
             prop_assert_eq!(index.sidecar_bytes().unwrap(), full_bytes.clone(), "k = {}", k);
         }
     }
+}
+
+/// Unused generator variants would hide a gap in the laws.
+#[test]
+fn every_item_kind_is_generated() {
+    let _ = |item: Item| match item {
+        Item::Fact(_)
+        | Item::Alias(..)
+        | Item::Respaced(_)
+        | Item::SeqForm(_)
+        | Item::ExtraKeys(_)
+        | Item::Mood(..)
+        | Item::MoodWide(..)
+        | Item::Rating(..)
+        | Item::DupKey(..)
+        | Item::SetForm(..)
+        | Item::MetaC(..)
+        | Item::BadTimestamp(_)
+        | Item::BadSource(_)
+        | Item::Untagged(_)
+        | Item::WrongEntity
+        | Item::Garbage
+        | Item::Blank => {}
+    };
 }

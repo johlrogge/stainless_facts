@@ -2,156 +2,212 @@
 //! their live values and the positions of their lines, for every
 //! attribute.
 
-use super::blind::{decode_line, BlindLine, CanonFields};
-use super::canon;
-use super::sidecar::{check_entity_type, Class, IndexKind, Sidecar};
+use super::attr_line::{
+    decode_line, restore_key, schema_changed, AttrLine, DecodeFields, Key, StoredKey, TypeFields,
+    Undecoded,
+};
+use super::sidecar::{Class, IndexKind, Sidecar};
 use super::{IndexError, Opened, Staleness, Update};
-use crate::{Operation, StreamPosition};
+use crate::live::{Live, LiveSet, Stamp};
+use crate::{Attr, Operation, SchemaVersion, StreamPosition};
+use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value as JsonValue};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 /// One entity seen with an attribute: the entity, the values of the
-/// attribute live on it now (ADR-001: each value's last line with this
-/// entity is an Assert), as canonical JSON in the log order of the Assert
-/// that made each live, and the positions of every line with this entity
-/// and tag. Stored as `[entity, [value, ..], [position, ..]]`, each value
-/// as the canonical JSON itself.
+/// attribute live on it now as a [`LiveSet`] fed every line with this
+/// entity and tag (so in exactly the order a reader's `LiveSet` lists
+/// them, and told apart by the same `Eq`), and the positions of those
+/// lines. Stored as `[entity, next_seq, [[value, known, at, seq], ..],
+/// [position, ..]]`: each live value as stored by [`StoredKey`], with the stamp of
+/// the assert that made it live, and the set's assert counter.
 ///
-/// The live values are kept as plain strings in memory and written as raw
-/// JSON only when the sidecar is saved, so applying a line does not
-/// validate JSON.
-#[derive(Clone, PartialEq)]
-pub(crate) struct HoldingEntry<E> {
+/// The stamp of a live value's latest assert is not stored, as nothing the
+/// index answers depends on it: a loaded set has it equal to the first, and
+/// equality ignores it.
+#[derive(Clone)]
+pub(crate) struct HoldingEntry<E, V> {
     entity: E,
-    live: Vec<Box<str>>,
+    live: LiveSet<Key<V>, ()>,
     positions: Vec<StreamPosition>,
 }
 
-impl<E: fmt::Debug> fmt::Debug for HoldingEntry<E> {
+impl<E: PartialEq, V: PartialEq> PartialEq for HoldingEntry<E, V> {
+    fn eq(&self, other: &Self) -> bool {
+        let (ours, theirs) = (self.live.as_slice(), other.live.as_slice());
+        self.entity == other.entity
+            && self.positions == other.positions
+            && self.live.next_seq() == other.live.next_seq()
+            && ours.len() == theirs.len()
+            && ours
+                .iter()
+                .zip(theirs)
+                .all(|(a, b)| a.value == b.value && a.first == b.first)
+    }
+}
+
+impl<E: fmt::Debug, V: fmt::Debug> fmt::Debug for HoldingEntry<E, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let live: Vec<&str> = self.live.iter().map(|key| &**key).collect();
+        let live: Vec<(&Attr<V>, Stamp)> = self
+            .live
+            .as_slice()
+            .iter()
+            .map(|live| (&live.value.attr, live.first))
+            .collect();
         (&self.entity, live, &self.positions).fmt(f)
     }
 }
 
-/// Canonical JSON values, serialized as raw JSON.
-struct RawKeys<'a>(&'a [Box<str>]);
+/// The live values of a holding, serialized as `[[value, known, at, seq],
+/// ..]`.
+struct LiveOut<'a, V>(&'a LiveSet<Key<V>, ()>);
 
-impl Serialize for RawKeys<'_> {
+impl<V: Serialize> Serialize for LiveOut<'_, V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{Error as _, SerializeSeq as _};
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for key in self.0 {
-            let raw = serde_json::from_str::<&RawValue>(key)
-                .map_err(|_| S::Error::custom("a live value is not JSON"))?;
-            seq.serialize_element(raw)?;
-        }
-        seq.end()
+        serializer.collect_seq(self.0.as_slice().iter().map(|live| {
+            (
+                StoredKey(&live.value),
+                live.value.is_known(),
+                live.first.at,
+                live.first.seq,
+            )
+        }))
     }
 }
 
-impl<E: Serialize> Serialize for HoldingEntry<E> {
+impl<E: Serialize, V: Serialize> Serialize for HoldingEntry<E, V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        (&self.entity, RawKeys(&self.live), &self.positions).serialize(serializer)
+        (
+            &self.entity,
+            self.live.next_seq(),
+            LiveOut(&self.live),
+            &self.positions,
+        )
+            .serialize(serializer)
     }
 }
 
-impl<E> HoldingEntry<E> {
-    /// Apply one line's operation on the value with canonical JSON `key`:
-    /// an Assert makes it live (no change if it already is), a Retract
-    /// makes it not live (no change if it was not).
-    fn apply(&mut self, key: String, op: Operation) {
-        let found = self.live.iter().position(|live| **live == *key);
-        match (op, found) {
-            (Operation::Assert, None) => self.live.push(key.into_boxed_str()),
-            (Operation::Retract, Some(i)) => {
-                self.live.remove(i);
-            }
-            (Operation::Assert, Some(_)) | (Operation::Retract, None) => {}
-        }
-    }
-}
-
-/// One attribute, by its tag, with the entities seen with it in the order
-/// they first appear. Stored as `[tag, [holding, ..]]`.
+/// One attribute, by its serialized tag, with the entities seen with it in
+/// the order they first appear. Stored as `[tag, [holding, ..]]`.
 #[derive(Clone)]
-pub(crate) struct AttrEntry<E> {
+pub(crate) struct AttrEntry<E, V> {
     tag: String,
-    holdings: Vec<HoldingEntry<E>>,
+    holdings: Vec<HoldingEntry<E, V>>,
     /// Entity to its slot in `holdings`.
     slot: HashMap<E, usize>,
 }
 
-impl<E: fmt::Debug> fmt::Debug for AttrEntry<E> {
+impl<E: fmt::Debug, V: fmt::Debug> fmt::Debug for AttrEntry<E, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         (&self.tag, &self.holdings).fmt(f)
     }
 }
 
 /// `slot` is derived from `holdings`, so it is not compared.
-impl<E: PartialEq> PartialEq for AttrEntry<E> {
+impl<E: PartialEq, V: PartialEq> PartialEq for AttrEntry<E, V> {
     fn eq(&self, other: &Self) -> bool {
         self.tag == other.tag && self.holdings == other.holdings
     }
 }
 
-impl<E: Serialize> Serialize for AttrEntry<E> {
+impl<E: Serialize, V: Serialize> Serialize for AttrEntry<E, V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         (&self.tag, &self.holdings).serialize(serializer)
     }
 }
 
-/// The entries of an attribute index: each tag's entities, tags in
-/// first-appearance order. Stored as
-/// `[[tag, [[entity, [value, ..], [position, ..]], ..]], ..]`.
-#[derive(Clone)]
-pub(crate) struct Aevt<E> {
-    entries: Vec<AttrEntry<E>>,
+/// The entries of an attribute index: each tag's entities (tags in
+/// first-appearance order), and the positions of every line read as an
+/// attribute `V` does not know. Stored as `{"attributes": [[tag,
+/// [holding, ..]], ..], "unknown": [position, ..]}`.
+pub(crate) struct Aevt<E, V, S> {
+    entries: Vec<AttrEntry<E, V>>,
     /// Tag to its slot in `entries`.
     slot: HashMap<String, usize>,
+    /// Lines read as unknown attributes, ascending.
+    pub(super) unknown: Vec<StreamPosition>,
+    source: PhantomData<fn() -> S>,
 }
 
-impl<E> Default for Aevt<E> {
+impl<E, V, S> Default for Aevt<E, V, S> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
             slot: HashMap::new(),
+            unknown: Vec::new(),
+            source: PhantomData,
+        }
+    }
+}
+
+impl<E: Clone, V: Clone, S> Clone for Aevt<E, V, S> {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            slot: self.slot.clone(),
+            unknown: self.unknown.clone(),
+            source: PhantomData,
         }
     }
 }
 
 /// `slot` is derived from `entries`, so it is not compared.
-impl<E: PartialEq> PartialEq for Aevt<E> {
+impl<E: PartialEq, V: PartialEq, S> PartialEq for Aevt<E, V, S> {
     fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries
+        self.entries == other.entries && self.unknown == other.unknown
     }
 }
 
-impl<E: Eq> Eq for Aevt<E> {}
+impl<E: Eq, V: Eq, S> Eq for Aevt<E, V, S> {}
 
-impl<E: Serialize> Serialize for Aevt<E> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.entries.serialize(serializer)
+impl<E: Serialize, V: Serialize, S> Serialize for Aevt<E, V, S> {
+    fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        #[derive(Serialize)]
+        struct Out<'a, T> {
+            attributes: &'a T,
+            unknown: &'a [StreamPosition],
+        }
+        Out {
+            attributes: &self.entries,
+            unknown: &self.unknown,
+        }
+        .serialize(serializer)
     }
 }
 
-impl<E: Eq + Hash> Aevt<E> {
+/// One stored holding: entity, next seq, live values, positions.
+type StoredHolding<E> = (
+    E,
+    u64,
+    Vec<(Box<RawValue>, bool, DateTime<Utc>, u64)>,
+    Vec<StreamPosition>,
+);
+
+/// The stored form of the entries.
+#[derive(Deserialize)]
+pub(crate) struct AevtStored<E> {
+    attributes: Vec<(String, Vec<StoredHolding<E>>)>,
+    unknown: Vec<StreamPosition>,
+}
+
+impl<E: Eq + Hash, V, S> Aevt<E, V, S> {
     /// The entities seen with `tag`; empty if none were.
-    fn holdings(&self, tag: &str) -> &[HoldingEntry<E>] {
+    fn holdings(&self, tag: &str) -> &[HoldingEntry<E, V>] {
         self.slot
             .get(tag)
             .map_or(&[], |&slot| self.entries[slot].holdings.as_slice())
     }
 
     /// The entry of `entity` under `tag`, if it was seen with it.
-    fn holding<Q>(&self, tag: &str, entity: &Q) -> Option<&HoldingEntry<E>>
+    fn holding<Q>(&self, tag: &str, entity: &Q) -> Option<&HoldingEntry<E, V>>
     where
         E: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -164,22 +220,73 @@ impl<E: Eq + Hash> Aevt<E> {
 /// The attribute index's header fields.
 #[derive(Serialize)]
 pub(crate) struct AevtHeader {
-    entity_type: &'static str,
     #[serde(flatten)]
-    canon: CanonFields,
+    types: TypeFields,
+    #[serde(flatten)]
+    decode: DecodeFields,
 }
 
-impl<E> IndexKind for Aevt<E>
+/// Restore one stored holding of `tag`.
+fn restore_holding<E, V>(
+    tag: &str,
+    stored: StoredHolding<E>,
+) -> Result<HoldingEntry<E, V>, IndexError>
+where
+    V: Serialize + DeserializeOwned + Eq,
+{
+    let (entity, next_seq, live, positions) = stored;
+    let mut values: Vec<Live<Key<V>, ()>> = Vec::with_capacity(live.len());
+    let mut raws: Vec<String> = Vec::with_capacity(live.len());
+    for (raw, known, at, seq) in live {
+        let first_position = || {
+            positions
+                .first()
+                .copied()
+                .ok_or(IndexError::Inconsistent("empty positions list"))
+        };
+        let text = raw.get().to_owned();
+        let Some(key) = restore_key::<V>(raw, known, tag)? else {
+            return Err(schema_changed(first_position()?));
+        };
+        if let Some(i) = values.iter().position(|live| live.value == key) {
+            // One value written twice, or two values the value type now
+            // reads as one.
+            return Err(if raws[i] == text {
+                IndexError::Inconsistent("live value listed twice")
+            } else {
+                schema_changed(first_position()?)
+            });
+        }
+        let stamp = Stamp { at, seq };
+        values.push(Live {
+            value: key,
+            first: stamp,
+            last: stamp,
+            source: (),
+        });
+        raws.push(text);
+    }
+    let live = LiveSet::from_parts(values, next_seq).map_err(IndexError::Inconsistent)?;
+    Ok(HoldingEntry {
+        entity,
+        live,
+        positions,
+    })
+}
+
+impl<E, V, S> IndexKind for Aevt<E, V, S>
 where
     E: Serialize + DeserializeOwned + Eq + Hash + Clone,
+    V: Serialize + DeserializeOwned + Eq + Hash + Clone + SchemaVersion,
+    S: DeserializeOwned,
 {
     const FORMAT: &'static str = "stainless-facts/attribute-index";
     const VERSION: u64 = 1;
     const SUFFIX: &'static str = ".aevt";
 
     type Header = AevtHeader;
-    type Stored = Vec<(String, Vec<(E, Vec<Box<RawValue>>, Vec<StreamPosition>)>)>;
-    type Line = BlindLine<E>;
+    type Stored = AevtStored<E>;
+    type Line = AttrLine<E, V>;
 
     fn emptied(&self) -> Self {
         Self::default()
@@ -187,22 +294,23 @@ where
 
     fn header(&self) -> AevtHeader {
         AevtHeader {
-            entity_type: std::any::type_name::<E>(),
-            canon: CanonFields::current(),
+            types: TypeFields::current::<E, V, S>(),
+            decode: DecodeFields::current(),
         }
     }
 
     /// The entity type as for the entity index
-    /// ([`IndexError::EntityTypeMismatch`]), then the version of the
-    /// canonical encoding and its probe ([`IndexError::HeaderMismatch`]).
+    /// ([`IndexError::EntityTypeMismatch`]), then the value and provenance
+    /// types, the schema version, the decode version and the probe
+    /// ([`IndexError::HeaderMismatch`]).
     fn check_header(&self, header: &Map<String, JsonValue>) -> Result<(), IndexError> {
-        check_entity_type::<E>(header)?;
-        CanonFields::check(header)
+        TypeFields::check::<E, V, S>(header)?;
+        DecodeFields::check(header)
     }
 
-    fn restored(&self, stored: Self::Stored) -> Result<Self, IndexError> {
+    fn restored(&self, stored: AevtStored<E>) -> Result<Self, IndexError> {
         let mut index = Self::default();
-        for (tag, holdings) in stored {
+        for (tag, holdings) in stored.attributes {
             if index
                 .slot
                 .insert(tag.clone(), index.entries.len())
@@ -215,53 +323,48 @@ where
                 holdings: Vec::with_capacity(holdings.len()),
                 slot: HashMap::with_capacity(holdings.len()),
             };
-            for (entity, live, positions) in holdings {
-                let mut seen = HashSet::with_capacity(live.len());
-                for key in &live {
-                    if canon::canonical(key.get()).ok().as_deref() != Some(key.get()) {
-                        return Err(IndexError::Inconsistent("live value is not canonical"));
-                    }
-                    if !seen.insert(key.get()) {
-                        return Err(IndexError::Inconsistent("live value listed twice"));
-                    }
-                }
+            for stored in holdings {
+                let holding = restore_holding(&entry.tag, stored)?;
                 if entry
                     .slot
-                    .insert(entity.clone(), entry.holdings.len())
+                    .insert(holding.entity.clone(), entry.holdings.len())
                     .is_some()
                 {
                     return Err(IndexError::DuplicateEntity);
                 }
-                entry.holdings.push(HoldingEntry {
-                    entity,
-                    live: live.into_iter().map(Box::<str>::from).collect(),
-                    positions,
-                });
+                entry.holdings.push(holding);
             }
             index.entries.push(entry);
         }
+        index.unknown = stored.unknown;
         Ok(index)
     }
 
-    /// Every attribute is indexed, so every line is decoded: entity,
-    /// attribute as raw text, timestamp and operation, not the provenance,
-    /// and the attribute's `v` canonicalised, other keys of the attribute
-    /// ignored. A line where any of that fails is skipped: an entity that
-    /// does not decode as `E`, an attribute that is not an object with a
-    /// string `t` nor a pair `[tag, v]`, `t` or `v` twice, a `v` without a
-    /// canonical form, a bad timestamp or operation, or a line that is not
-    /// a well-formed five-element line. Nothing is irrelevant.
-    fn classify(&self, line: &[u8]) -> Class<BlindLine<E>> {
-        decode_line(line).map_or(Class::Skipped, Class::Indexed)
+    /// Every line is decoded as an [`OpenFact<E, V, S>`](crate::OpenFact)
+    /// reader decodes it: a line the reader rejects is skipped, any other
+    /// is indexed. Nothing is irrelevant. A known value with no serialized
+    /// tag (a bug in `V`'s `Serialize`) cannot be placed, so it fails the
+    /// scan.
+    fn classify(&self, line: &[u8]) -> Class<AttrLine<E, V>> {
+        match decode_line::<E, V, S>(line) {
+            Err(Undecoded::Rejected) => Class::Skipped,
+            Err(Undecoded::NoTag(reason)) => Class::Unindexable(reason),
+            Ok(line) => Class::Indexed(line),
+        }
     }
 
-    fn apply(&mut self, at: StreamPosition, line: BlindLine<E>) {
-        let BlindLine {
+    fn apply(&mut self, at: StreamPosition, line: AttrLine<E, V>) {
+        let AttrLine {
             entity,
             tag,
             key,
+            at: timestamp,
             op,
+            ..
         } = line;
+        if !key.is_known() {
+            self.unknown.push(at);
+        }
         let slot = match self.slot.get(&tag) {
             Some(&slot) => slot,
             None => {
@@ -283,7 +386,7 @@ where
                 entry.slot.insert(entity.clone(), slot);
                 entry.holdings.push(HoldingEntry {
                     entity,
-                    live: Vec::new(),
+                    live: LiveSet::new(),
                     positions: Vec::new(),
                 });
                 slot
@@ -291,10 +394,21 @@ where
         };
         let holding = &mut entry.holdings[slot];
         holding.positions.push(at);
-        holding.apply(key, op);
+        match op {
+            Operation::Assert => {
+                holding.live.assert(key, timestamp, ());
+            }
+            Operation::Retract => {
+                holding.live.retract(&key);
+            }
+        }
     }
 
     fn check_entries(&self, end: StreamPosition) -> Result<HashSet<StreamPosition>, &'static str> {
+        if !self.unknown.windows(2).all(|w| w[0] < w[1]) {
+            return Err("unknown positions not strictly ascending");
+        }
+        let unknown: HashSet<StreamPosition> = self.unknown.iter().copied().collect();
         let mut indexed = HashSet::new();
         for entry in &self.entries {
             if entry.holdings.is_empty() {
@@ -303,9 +417,9 @@ where
             for holding in &entry.holdings {
                 let positions = &holding.positions;
                 let last = positions.last().ok_or("empty positions list")?;
-                if holding.live.len() > positions.len() {
-                    // Each live value needs an Assert line of its own.
-                    return Err("more live values than positions");
+                if holding.live.next_seq() > positions.len() as u64 {
+                    // Each assert takes a seq and has a line of its own.
+                    return Err("more asserts than positions");
                 }
                 if !positions.windows(2).all(|w| w[0] < w[1]) {
                     return Err("positions not strictly ascending");
@@ -319,16 +433,30 @@ where
                         return Err("position under two entries");
                     }
                 }
+                if holding.live.iter().any(|live| !live.value.is_known())
+                    && !positions.iter().any(|p| unknown.contains(p))
+                {
+                    return Err("unknown live value without an unknown position");
+                }
             }
+        }
+        if !unknown.is_subset(&indexed) {
+            return Err("unknown position is not indexed");
         }
         Ok(indexed)
     }
 
-    /// As for the value index: the entity type may have changed, or how
-    /// this build reads a line, so the neutral
-    /// [`Staleness::SchemaChanged`].
+    /// As for the value index: [`Staleness::SchemaChanged`].
     fn rechecked(at: StreamPosition) -> Staleness {
         Staleness::SchemaChanged { at }
+    }
+
+    fn unknown_positions(&self) -> &[StreamPosition] {
+        &self.unknown
+    }
+
+    fn still_unknown(&self, line: &[u8]) -> bool {
+        decode_line::<E, V, S>(line).is_ok_and(|line| !line.key.is_known())
     }
 }
 
@@ -344,8 +472,7 @@ pub struct Holding<'a, E> {
     /// The entity.
     pub entity: &'a E,
     /// Whether the entity has the attribute now: at least one of its
-    /// values is live on it (the last line with this entity, tag and value
-    /// is an Assert). The values are
+    /// values is live on it. The values are
     /// [`live_values`](AttributeIndex::live_values).
     pub live: bool,
     /// The positions of every line with this entity and tag, whatever the
@@ -362,7 +489,7 @@ impl<E> Clone for Holding<'_, E> {
 impl<E> Copy for Holding<'_, E> {}
 
 impl<'a, E> Holding<'a, E> {
-    fn of(entry: &'a HoldingEntry<E>) -> Self {
+    fn of<V>(entry: &'a HoldingEntry<E, V>) -> Self {
         Self {
             entity: &entry.entity,
             live: !entry.live.is_empty(),
@@ -379,83 +506,63 @@ impl<'a, E> Holding<'a, E> {
 /// now. Unlike the [`ValueIndex`](crate::ValueIndex), it needs no list of
 /// attributes: every attribute is indexed, but a value is kept only while
 /// it is live, so the sidecar grows with the current state and the number
-/// of lines, not with every value ever written. Each value keeps its own
-/// liveness (ADR-001): it is live on an entity iff its last line with that
-/// entity is an Assert, so an Assert of a value already live changes
-/// nothing and a Retract of a value that is not live changes nothing
-/// (both lines are still recorded as positions). An entity has the
+/// of lines, not with every value ever written. An entity has the
 /// attribute now iff at least one value is live
 /// ([`entities_with`](Self::entities_with), [`has`](Self::has)). Entities
 /// that no longer have it are kept, so [`history`](Self::history) gives
 /// every entity ever seen with it; one with only Retract lines is recorded
 /// too, as the other indexes do.
 ///
-/// Tags are kept in the order they first appear in the stream, each tag's
-/// entities in the order they first appear, and each entity's live values
-/// in the log order of the Assert that made each live (the first Assert
-/// after its last Retract), so a value retracted and asserted again moves
-/// to the end. That is the order of the lines, not of their timestamps: a
-/// [`LiveSet`](crate::LiveSet) lists its values by the timestamp of their
-/// first Assert, so a backdated Assert comes earlier there than here.
+/// Tags are kept in the order they first appear in the stream, and each
+/// tag's entities in the order they first appear.
 ///
-/// # Values without a value type
+/// # Agreeing with the reader
 ///
-/// The index never decodes a value with your value type, so it needs none
-/// (it has only the entity type `E`), and it indexes attributes your value
-/// type does not know ([`Attr::Unknown`](crate::Attr)) as well as known
-/// ones. A value is identified as in the
-/// [`ValueIndex`](crate::ValueIndex#values-without-a-value-type), by a
-/// canonical JSON encoding of the attribute's `v` computed from the line's
-/// raw text, so integers wider than 64 bits stay exact, `1.0` and `1` are
-/// one value, and keys of the attribute besides `t` and `v` are ignored.
-/// For a known attribute this can differ from your value type's `Eq`, in
-/// both directions, so the live values can be a subset or a superset of a
-/// fold's; this is the conflation of ADR-004. The identity also includes
-/// the literal tag: a variant your value type reads under several names
-/// (serde's `alias`, or a `rename` that kept the old name as an alias) is
-/// one attribute to a reader but one tag per name to the index, so an
-/// Assert under `"ISRC"` and a Retract under `"Isrc"` leave the value live
-/// under `"ISRC"` here while a fold has it retracted. An
-/// [`OpenFact`](crate::OpenFact) reader also rejects a few lines the index
-/// takes, as described there.
+/// The index answers as a reader of the stream does: decode every line as
+/// an [`OpenFact<E, V, S>`](crate::OpenFact), keep the lines it accepts,
+/// and feed each (entity, serialized tag) its lines in a
+/// [`LiveSet`](crate::LiveSet). [`live_values`](Self::live_values) gives
+/// exactly that set's values, in exactly its order
+/// ([`LiveSet::iter`](crate::LiveSet::iter): by the timestamp of the
+/// assert that made each live, then log order), because the index keeps a
+/// `LiveSet` of its own, fed the same lines and comparing values with the
+/// same [`Attr<V>`] `Eq`. Lines are decoded, and values stored and
+/// restored, as for the
+/// [`ValueIndex`](crate::ValueIndex#agreeing-with-the-reader) (a live value
+/// as the attribute text of the assert that made it live); so `V` must be
+/// `Eq + Hash`, attributes your value type does not know are indexed too,
+/// and a value written under a serde alias is the value its serialized
+/// name has. A line the reader rejects is [skipped](Self::skipped). A line
+/// whose value `V` knows but that has no serialized tag (a bug in `V`'s
+/// `Serialize`, such as an untagged variant) cannot be placed under a tag,
+/// so [`build`](Self::build) and [`update`](Self::update) fail with
+/// [`IndexError::UnindexableLine`] rather than skip it.
 ///
-/// # Classifying lines
+/// # Staleness and schema changes
 ///
-/// Every attribute is indexed, so every line is decoded: entity,
-/// attribute, timestamp and operation (so a line an
-/// [`OpenFact`](crate::OpenFact) reader would reject for them is not
-/// indexed), but not the provenance. A line is recorded in
-/// [`skipped`](Self::skipped) if that fails: its entity does not decode as
-/// `E`, its attribute is neither an object with a string `t` nor a pair
-/// `[tag, v]` (serde's sequence form, indexed like the object), the
-/// attribute has `t` or `v` twice, its `v` has no canonical form (an object
-/// with the same key twice, a number outside the range of `f64`, or nesting
-/// deeper than 128), or it is not a well-formed five-element line.
+/// As for the [`ValueIndex`](crate::ValueIndex#staleness-and-schema-changes):
+/// the sidecar records the entity, value and provenance types,
+/// [`SchemaVersion::SCHEMA_VERSION`](crate::SchemaVersion::SCHEMA_VERSION),
+/// the decode version and the probe, and a sidecar for others is rebuilt;
+/// loading decodes the stored live values' line text with `V` again, and
+/// fails with [`Staleness::SchemaChanged`] if one now decodes differently;
+/// and the first
+/// [`update`](Self::update) after a [`load`](Self::load) re-checks the
+/// skipped lines and the lines read as unknown attributes, and rebuilds
+/// with [`Staleness::SchemaChanged`] if one is now read differently. So
+/// adding a variant, or a field with a default, needs no version bump; the
+/// changes that do are the value index's.
 ///
-/// # Staleness and changes
-///
-/// The stream is checked as for an [`EntityIndex`](crate::EntityIndex) (see
-/// [Staleness](crate::index#staleness)). The sidecar also records the
-/// version of the canonical encoding (`canon_version`) and, as a safety
-/// net, the canonical encoding of a fixed set of sample values (`canon`); a
-/// sidecar written by a build that encodes values differently is not
-/// loaded ([`IndexError::HeaderMismatch`]), so
-/// [`open_or_build`](Self::open_or_build) rebuilds. The first
-/// [`update`](Self::update) after a [`load`](Self::load) also re-checks the
-/// skipped lines: if one now classifies, what the index reads changed (the
-/// entity type, or how this build reads a line) and the index is rebuilt
-/// with [`Staleness::SchemaChanged`].
-///
-/// Two indexes are equal when they have the same entries, skipped lines,
-/// count, end and anchor.
+/// Two indexes are equal when they have the same entries, unknown lines,
+/// skipped lines, count, end and anchor.
 ///
 /// # Example
 ///
 /// ```
 /// use serde::{Deserialize, Serialize};
-/// use stainless_facts::{AttributeIndex, Fact, FactStreamWriter, Operation};
+/// use stainless_facts::{Attr, AttributeIndex, Fact, FactStreamWriter, Operation, SchemaVersion};
 ///
-/// #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 /// #[serde(tag = "t", content = "v")]
 /// enum Track {
 ///     Title(String),
@@ -463,28 +570,36 @@ impl<'a, E> Holding<'a, E> {
 ///     Purchased(bool),
 /// }
 ///
+/// impl SchemaVersion for Track {}
+///
 /// let dir = tempfile::tempdir()?;
 /// let path = dir.path().join("facts.stream");
-/// let fact = |e: u64, v, op| Fact::new(e, v, "2024-01-01T00:00:00Z".parse().unwrap(), "me".to_owned(), op);
+/// let at = |day: u32| format!("2024-01-{day:02}T00:00:00Z").parse().unwrap();
+/// let fact = |e: u64, v, day, op| Fact::new(e, v, at(day), "me".to_owned(), op);
 /// FactStreamWriter::open(&path)?.write_batch(&[
-///     fact(1, Track::Title("Song".into()), Operation::Assert),
-///     fact(1, Track::Tag("live".into()), Operation::Assert),
-///     fact(1, Track::Tag("rare".into()), Operation::Assert),
-///     fact(2, Track::Tag("live".into()), Operation::Assert),
-///     fact(2, Track::Tag("live".into()), Operation::Retract),
-///     fact(3, Track::Purchased(true), Operation::Assert),
+///     fact(1, Track::Title("Song".into()), 1, Operation::Assert),
+///     fact(1, Track::Tag("live".into()), 2, Operation::Assert),
+///     // Backdated: first in a reader's live set, so first here too.
+///     fact(1, Track::Tag("rare".into()), 1, Operation::Assert),
+///     fact(2, Track::Tag("live".into()), 1, Operation::Assert),
+///     fact(2, Track::Tag("live".into()), 2, Operation::Retract),
+///     fact(3, Track::Purchased(true), 1, Operation::Assert),
 /// ])?;
 ///
 /// // Load the sidecar and bring it up to date, or build it.
-/// let (index, _) = AttributeIndex::<u64>::open_or_build(&path)?;
+/// let (index, _) = AttributeIndex::<u64, Track, String>::open_or_build(&path)?;
 ///
 /// // Which tracks have a tag now, and which ever had one.
 /// let now: Vec<u64> = index.entities_with("Tag").map(|h| *h.entity).collect();
 /// assert_eq!(now, [1]);
 /// assert_eq!(index.history("Tag").count(), 2);
 ///
-/// // The live values, as canonical JSON.
-/// assert_eq!(index.live_values("Tag", &1).collect::<Vec<_>>(), [r#""live""#, r#""rare""#]);
+/// // The live values, as the reader decodes them, in the reader's order.
+/// let tags: Vec<&Attr<Track>> = index.live_values("Tag", &1).collect();
+/// assert_eq!(
+///     tags,
+///     [&Attr::Known(Track::Tag("rare".into())), &Attr::Known(Track::Tag("live".into()))]
+/// );
 /// assert!(!index.has("Tag", &2));
 ///
 /// // Every attribute is indexed, and the attributes of one entity are cheap.
@@ -492,22 +607,28 @@ impl<'a, E> Holding<'a, E> {
 /// assert_eq!(index.attributes_of(&1).collect::<Vec<_>>(), ["Title", "Tag"]);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Clone)]
-pub struct AttributeIndex<E>(pub(super) Sidecar<Aevt<E>>);
+pub struct AttributeIndex<E, V, S>(pub(super) Sidecar<Aevt<E, V, S>>);
 
-impl<E: PartialEq> PartialEq for AttributeIndex<E> {
+impl<E: Clone, V: Clone, S> Clone for AttributeIndex<E, V, S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<E: PartialEq, V: PartialEq, S> PartialEq for AttributeIndex<E, V, S> {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
 
-impl<E: Eq> Eq for AttributeIndex<E> {}
+impl<E: Eq, V: Eq, S> Eq for AttributeIndex<E, V, S> {}
 
-impl<E: fmt::Debug> fmt::Debug for AttributeIndex<E> {
+impl<E: fmt::Debug, V: fmt::Debug, S> fmt::Debug for AttributeIndex<E, V, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let index = &self.0;
         f.debug_struct("AttributeIndex")
             .field("entries", &index.entries.entries)
+            .field("unknown", &index.entries.unknown)
             .field("end", &index.end)
             .field("anchor", &index.anchor)
             .field("indexed", &index.indexed)
@@ -517,12 +638,21 @@ impl<E: fmt::Debug> fmt::Debug for AttributeIndex<E> {
     }
 }
 
-impl<E> AttributeIndex<E>
+impl<E, V, S> AttributeIndex<E, V, S>
 where
     E: Serialize + DeserializeOwned + Eq + Hash + Clone,
+    V: Serialize + DeserializeOwned + Eq + Hash + Clone + SchemaVersion,
+    S: DeserializeOwned,
 {
     /// Index every attribute in the whole stream at `stream`. A missing
     /// stream is indexed as empty.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::Io`] if the stream cannot be read, and
+    /// [`IndexError::UnindexableLine`] for a line whose value `V` knows
+    /// but has no serialized tag (see
+    /// [Agreeing with the reader](Self#agreeing-with-the-reader)).
     pub fn build(stream: impl AsRef<Path>) -> Result<Self, IndexError> {
         Sidecar::build(stream.as_ref(), Aevt::default()).map(Self)
     }
@@ -531,15 +661,14 @@ where
     /// `facts.stream` has the sidecar `facts.stream.aevt` in the same
     /// directory.
     pub fn sidecar_path(stream: impl AsRef<Path>) -> PathBuf {
-        Sidecar::<Aevt<E>>::sidecar_path(stream.as_ref())
+        Sidecar::<Aevt<E, V, S>>::sidecar_path(stream.as_ref())
     }
 
     /// Load an index saved with [`save`](Self::save).
     ///
     /// The stream is not checked here; the next [`update`](Self::update)
-    /// checks it. The first `update` after a load also re-checks the
-    /// skipped lines, in case `E` or how this build reads a line changed so
-    /// that they now classify (see [`Staleness::SchemaChanged`]).
+    /// checks it, and also re-checks the skipped lines and the lines read
+    /// as unknown attributes (see [`Staleness::SchemaChanged`]).
     ///
     /// # Errors
     ///
@@ -549,18 +678,26 @@ where
     /// [`IndexError::NotAnIndex`] (also if a header field is missing),
     /// [`IndexError::UnsupportedVersion`],
     /// [`IndexError::EntityTypeMismatch`] if it was saved for another
-    /// entity type, [`IndexError::HeaderMismatch`] if it was saved by a
-    /// build that encodes values differently (`canon_version` or `canon`),
-    /// [`IndexError::DuplicateEntity`] if it lists an entity twice under
-    /// one tag, and [`IndexError::Inconsistent`] if the fields contradict
-    /// each other: each tag must be listed once and with an entity, each
-    /// live value must be canonical and listed once for its entity, each
-    /// entity's positions must be non-empty, at least as many as its live
-    /// values, strictly ascending and before `end`, no position may be
-    /// under two entries (a line has one tag and one entity), `indexed`
-    /// must equal the number of positions, the skipped positions must be
-    /// strictly ascending, before `end` and not indexed, and the anchor
-    /// must cover `min(end, 4096)` bytes.
+    /// entity type, [`IndexError::HeaderMismatch`] if it was saved for
+    /// another value or provenance type (`value_type`, `source_type`),
+    /// schema version (`schema_version`) or by a build that decodes
+    /// differently (`decode_version` or `probe`), [`IndexError::Stale`]
+    /// with [`Staleness::SchemaChanged`] if a stored live value no longer
+    /// decodes as `V` under its tag, or two of one entity now decode to
+    /// one, [`IndexError::DuplicateEntity`] if it lists an entity twice
+    /// under one tag, and [`IndexError::Inconsistent`] if the fields
+    /// contradict each other: each tag must be listed once and with an
+    /// entity, each unknown live value must be an attribute with that tag,
+    /// each live value listed once for its entity, in first-assert order,
+    /// with distinct seqs below the next seq, each entity's positions must
+    /// be non-empty, at least as many as its asserts (the next seq),
+    /// strictly ascending and before `end`, no position may be under two
+    /// entries (a line has one tag and one entity), the unknown positions
+    /// must be strictly ascending and indexed, an entity with an unknown
+    /// live value must have an unknown position, `indexed` must equal the
+    /// number of positions, the skipped positions must be strictly
+    /// ascending, before `end` and not indexed, and the anchor must cover
+    /// `min(end, 4096)` bytes.
     pub fn load(sidecar: impl AsRef<Path>) -> Result<Self, IndexError> {
         Sidecar::load(sidecar.as_ref(), &Aevt::default()).map(Self)
     }
@@ -580,12 +717,14 @@ where
     /// [`EntityIndex::open_or_build`](crate::EntityIndex::open_or_build)
     /// does: load and [update](Self::update), or [build](Self::build) if
     /// the sidecar is missing or cannot be loaded (also when it was saved
-    /// by a build that encodes values differently), then save if the index
-    /// changed and the stream exists.
+    /// for other types, another schema version or by a build that decodes
+    /// differently, or when a stored value no longer decodes), then save if
+    /// the index changed and the stream exists.
     ///
     /// # Errors
     ///
-    /// [`IndexError::Io`] if the stream cannot be read.
+    /// [`IndexError::Io`] if the stream cannot be read, and
+    /// [`IndexError::UnindexableLine`] as for [`build`](Self::build).
     pub fn open_or_build(stream: impl AsRef<Path>) -> Result<(Self, Opened), IndexError> {
         let (index, opened) = Sidecar::open_or_build(stream.as_ref(), Aevt::default())?;
         Ok((Self(index), opened))
@@ -601,16 +740,21 @@ where
     /// [`EntityIndex::update`](crate::EntityIndex::update) does: add the
     /// complete lines appended since [`end`](Self::end), or rebuild from the
     /// start if the index is stale. The first update after a
-    /// [`load`](Self::load) also re-checks the skipped lines
+    /// [`load`](Self::load) also re-checks the skipped and unknown lines
     /// ([`Staleness::SchemaChanged`]). On error, the index is left as it
     /// was.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::Io`] if the stream cannot be read, and
+    /// [`IndexError::UnindexableLine`] as for [`build`](Self::build).
     pub fn update(&mut self, stream: impl AsRef<Path>) -> Result<Update, IndexError> {
         self.0.update(stream.as_ref())
     }
 
-    /// The distinct tags of the attributes in the stream, in the order they
-    /// first appear. A tag stays listed when no entity has the attribute
-    /// any more.
+    /// The distinct (serialized) tags of the attributes in the stream, in
+    /// the order they first appear. A tag stays listed when no entity has
+    /// the attribute any more.
     pub fn tags(&self) -> impl ExactSizeIterator<Item = &str> {
         self.0
             .entries
@@ -633,13 +777,16 @@ where
         self.0.entries.holdings(tag).iter().map(Holding::of)
     }
 
-    /// The values of the attribute `tag` live on `entity`, as canonical
-    /// JSON (see [Values without a value
-    /// type](Self#values-without-a-value-type)), in the log order of the
-    /// Assert that made each live (not by timestamp, unlike
-    /// [`LiveSet::iter`](crate::LiveSet::iter)). Empty if the entity does
-    /// not have the attribute.
-    pub fn live_values<Q>(&self, tag: &str, entity: &Q) -> impl ExactSizeIterator<Item = &str>
+    /// The values of the attribute `tag` live on `entity`, as a reader
+    /// decodes them, in the order of [`LiveSet::iter`](crate::LiveSet::iter)
+    /// for a reader's fold of the same lines: by the stamp (timestamp, then
+    /// log order) of the assert that made each live. Empty if the entity
+    /// does not have the attribute.
+    pub fn live_values<Q>(
+        &self,
+        tag: &str,
+        entity: &Q,
+    ) -> impl ExactSizeIterator<Item = &Attr<V>> + '_
     where
         E: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -649,7 +796,7 @@ where
             .holding(tag, entity)
             .map_or(&[][..], |holding| holding.live.as_slice())
             .iter()
-            .map(|key| &**key)
+            .map(|live| &live.value.attr)
     }
 
     /// Whether `entity` has the attribute `tag` now: at least one of its
@@ -691,12 +838,10 @@ where
         self.0.indexed
     }
 
-    /// The positions of lines that are neither blank nor indexed: a line
-    /// whose entity does not decode as `E`, whose attribute is neither an
-    /// object with a string `t` nor a pair `[tag, v]`, has `t` or `v` twice
-    /// or a `v` without a canonical form, whose timestamp or operation
-    /// does not decode, or that is not a well-formed five-element line.
-    /// Ascending.
+    /// The positions of the lines an [`OpenFact<E, V, S>`](crate::OpenFact)
+    /// reader rejects (a line that is not JSON, not a five-element line, or
+    /// whose entity, attribute, timestamp, provenance or operation does not
+    /// decode). Ascending.
     pub fn skipped(&self) -> &[StreamPosition] {
         &self.0.skipped
     }

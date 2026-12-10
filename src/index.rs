@@ -58,33 +58,46 @@
 //! positions of their lines. It is built, updated, checked and saved like
 //! the entity index, in its own sidecar (`<stream>.vaet`), and also
 //! records the value type, the ref tags and
-//! [`RefSchema::SCHEMA_VERSION`](crate::RefSchema::SCHEMA_VERSION), so a
-//! sidecar written for another schema is rebuilt.
+//! [`SchemaVersion::SCHEMA_VERSION`](crate::SchemaVersion::SCHEMA_VERSION),
+//! so a sidecar written for another schema is rebuilt.
 //!
 //! # Value index
 //!
 //! A [`ValueIndex`] (Datomic's AVET, for the attributes you opt in by tag)
 //! answers "which entity has this value?" from memory: for each opted-in
 //! attribute and each of its values it lists the entities holding it, with
-//! liveness and the positions of their lines. It never decodes values with
-//! your value type: a value is identified by a canonical JSON encoding of
-//! the attribute's `v`, so unknown attributes are indexed too and integers
-//! wider than 64 bits stay exact. It is built, updated, checked and saved
-//! like the entity index, in its own sidecar (`<stream>.avet`), and also
-//! records the opted-in tags and the version of the canonical encoding
-//! (with a probe of it), so a sidecar for other tags or another encoding is
-//! rebuilt.
+//! liveness and the positions of their lines. It agrees with a reader:
+//! each line is decoded as an [`OpenFact<E, V, S>`](crate::OpenFact)
+//! decodes it and values are told apart by [`Attr<V>`](crate::Attr)'s own
+//! `Eq`, so serde aliases, unknown attributes and integers wider than 64
+//! bits mean what they mean to the reader, and a value is live on an
+//! entity iff it is in that entity's [`LiveSet`](crate::LiveSet) for the
+//! attribute. The value type must be `Eq + Hash`. It is built, updated,
+//! checked and saved like the entity index, in its own sidecar
+//! (`<stream>.avet`), stores each value as the attribute text of the line
+//! it was first read from and decodes it back on load as the reader does,
+//! and also records the entity, value and provenance types,
+//! [`SchemaVersion::SCHEMA_VERSION`](crate::SchemaVersion::SCHEMA_VERSION),
+//! the opted-in tags and the version of this crate's decoding (with a
+//! probe of serde_json's), so a sidecar for others is rebuilt.
 //!
 //! # Attribute index
 //!
 //! An [`AttributeIndex`] (Datomic's AEVT, for every attribute) answers
 //! "which entities have this attribute?" from memory: for each attribute
-//! it lists the entities seen with it, the values live on each now (by the
-//! same canonical JSON encoding as the value index) and the positions of
-//! their lines. It is V-blind like the value index, needs no list of
-//! attributes, and is built, updated, checked and saved like the entity
-//! index, in its own sidecar (`<stream>.aevt`), which also records the
-//! version of the canonical encoding (with a probe of it).
+//! it lists the entities seen with it, the values live on each now, in
+//! exactly the order of a reader's [`LiveSet`](crate::LiveSet), and the
+//! positions of their lines. It decodes lines as the value index does,
+//! needs no list of attributes, and is built, updated, checked and saved
+//! like the entity index, in its own sidecar (`<stream>.aevt`), with the
+//! same header fields as the value index but the tags.
+//!
+//! Both re-check, on the first update after a load, the lines they read as
+//! attributes the value type did not know, so a variant added to it
+//! rebuilds them ([`Staleness::SchemaChanged`]) without a version bump; and
+//! both fail the load with [`Staleness::SchemaChanged`] (so
+//! `open_or_build` rebuilds) when a stored value no longer decodes as the
+//! value type, for example after a variant was removed.
 //!
 //! # Subtrees
 //!
@@ -98,9 +111,8 @@
 //! The index does blocking file I/O. From async code, call it inside
 //! `tokio::task::spawn_blocking`.
 
+mod attr_line;
 mod attribute;
-mod blind;
-mod canon;
 mod entities;
 mod reverse;
 mod sidecar;
@@ -109,7 +121,7 @@ mod value;
 pub use attribute::{AttributeIndex, Holding};
 pub use entities::{read_subtree, EntityIndex, Subtree};
 pub use reverse::{Referrer, ReverseIndex};
-pub use value::{Holder, ValueIndex};
+pub use value::{HeldValue, Holder, ValueIndex};
 
 use crate::StreamPosition;
 use std::io;
@@ -168,9 +180,20 @@ pub enum Staleness {
     /// changed since it was built. For a `ReverseIndex`, for example, a ref
     /// attribute's payload that did not decode now does: the value type, or
     /// the entity type, changed. For a `ValueIndex` or an `AttributeIndex`,
-    /// the entity type may have changed, or how this build reads a line's
-    /// timestamp, operation or value (a newer crate or dependency that
-    /// accepts more).
+    /// the entity, value or provenance type may have changed, or how this
+    /// build reads a line (a newer crate or dependency that accepts more).
+    ///
+    /// For a `ValueIndex` or an `AttributeIndex`, it also fires when a line
+    /// the index read as an attribute the value type did not know (an
+    /// [`UnknownAttribute`](crate::UnknownAttribute)) now decodes as a
+    /// known value: a variant was added to the value type. Adding a variant
+    /// therefore needs no
+    /// [`SCHEMA_VERSION`](crate::SchemaVersion::SCHEMA_VERSION) bump. And
+    /// [`ValueIndex::load`] and [`AttributeIndex::load`] fail with it when
+    /// a stored value no longer decodes as the value type (a variant was
+    /// removed, a payload type changed), or no longer serializes under its
+    /// tag, or two stored values now decode to one; `at` is then the first
+    /// line of the value.
     ///
     /// It also fires when the line is now irrelevant rather than indexed
     /// (for a `ReverseIndex`, it decodes to a value that is not a ref). The
@@ -179,7 +202,8 @@ pub enum Staleness {
     /// answer.
     #[non_exhaustive]
     SchemaChanged {
-        /// The first skipped line that now classifies.
+        /// The first line, skipped, read as unknown, or with a stored value
+        /// that no longer decodes, that the index now reads differently.
         at: StreamPosition,
     },
 }
@@ -209,7 +233,7 @@ impl std::fmt::Display for Staleness {
             ),
             Staleness::SchemaChanged { at } => write!(
                 f,
-                "the skipped line at byte {} is no longer skipped, so the schema changed",
+                "the line at byte {} is read differently than when it was indexed, so the schema changed",
                 at.offset()
             ),
         }
@@ -299,9 +323,9 @@ pub enum IndexError {
     /// A header field of the index file, other than the entity type
     /// ([`EntityTypeMismatch`](Self::EntityTypeMismatch)), does not match
     /// this reader: for a [`ReverseIndex`], the `value_type`, `ref_tags` or
-    /// `schema_version`, for a [`ValueIndex`], the `tags`, the
-    /// `canon_version` or the `canon` probe, and for an [`AttributeIndex`],
-    /// the `canon_version` or the `canon` probe. `found` and `expected` are
+    /// `schema_version`; for a [`ValueIndex`] or an [`AttributeIndex`], the
+    /// `value_type`, `source_type`, `schema_version`, `decode_version` or
+    /// the `probe`, and for a `ValueIndex` also the `tags`. `found` and `expected` are
     /// the field's values as JSON, except that a string where a string is
     /// expected is given as it is, without quotes.
     #[error("Index header field {field} is {found}, expected {expected}")]
@@ -337,18 +361,38 @@ pub enum IndexError {
         tag: String,
     },
 
-    /// A value to look up in a [`ValueIndex`] has no canonical JSON form;
-    /// `reason` says why.
+    /// A value to look up in a [`ValueIndex`] cannot be looked up; `reason`
+    /// says why.
     #[error("Value cannot be looked up: {reason}")]
     #[non_exhaustive]
     InvalidValue {
-        /// Why the value has no canonical form.
+        /// Why the value cannot be looked up.
+        reason: InvalidValueReason,
+    },
+
+    /// A [`ValueIndex`] or an [`AttributeIndex`] met a line that an
+    /// [`OpenFact`](crate::OpenFact) reader accepts, decoded as a value of
+    /// your value type, but that value has no serialized tag: it does not
+    /// serialize, or not to an object with a string `t` (`reason` says
+    /// which). The index needs the tag to place the value, so it refuses
+    /// to build or update rather than skip the line. This is a bug in the
+    /// value type (for example an untagged variant), not in the data: an
+    /// [`AttributeIndex`] reports it for any such line, a [`ValueIndex`]
+    /// never (no tag it was built for can match the value, so the line is
+    /// not one of its attributes).
+    #[error("Line at byte {} cannot be indexed: {reason}", at.offset())]
+    #[non_exhaustive]
+    UnindexableLine {
+        /// The line.
+        at: StreamPosition,
+        /// Why its value cannot be indexed.
         reason: InvalidValueReason,
     },
 }
 
-/// Why a value to look up in a [`ValueIndex`] has no canonical JSON form
-/// ([`IndexError::InvalidValue`]).
+/// Why a value cannot be looked up in a [`ValueIndex`]
+/// ([`IndexError::InvalidValue`]), or a line's value cannot be indexed
+/// ([`IndexError::UnindexableLine`]).
 ///
 /// New variants may be added in minor releases, so a `match` needs a
 /// wildcard arm.
@@ -358,14 +402,10 @@ pub enum InvalidValueReason {
     /// The value does not serialize to JSON with serde_json (for example a
     /// map whose keys are not strings).
     NotJson,
-    /// The JSON has an object with the same key twice.
-    DuplicateKey,
-    /// The JSON has a number outside the range of `f64`.
-    OutOfRange,
-    /// The JSON has arrays and objects nested more than 128 deep.
-    TooDeep,
-    /// A whole attribute does not serialize as an object with a string
-    /// `t`, nor as a pair `[tag, v]` with a string tag.
+    /// A whole value does not serialize as an object with a string `t`, or
+    /// `{"t": tag, "v": payload}` does not decode as an
+    /// [`Attr`](crate::Attr) (for example a payload with a number outside
+    /// the range of `f64`).
     NotAnAttribute,
 }
 
@@ -373,26 +413,10 @@ impl std::fmt::Display for InvalidValueReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             InvalidValueReason::NotJson => "it does not serialize to JSON",
-            InvalidValueReason::DuplicateKey => "an object has the same key twice",
-            InvalidValueReason::OutOfRange => "a number is outside the range of f64",
-            InvalidValueReason::TooDeep => "nested more than 128 deep",
             InvalidValueReason::NotAnAttribute => {
-                "not an attribute: an object with a string `t`, or a pair `[tag, v]` with a string tag"
+                "not an attribute: an object with a string `t` that decodes as one"
             }
         })
-    }
-}
-
-impl From<canon::CanonError> for InvalidValueReason {
-    fn from(error: canon::CanonError) -> Self {
-        match error {
-            // serde_json writes valid JSON, so this is not expected.
-            canon::CanonError::Invalid => InvalidValueReason::NotJson,
-            canon::CanonError::DuplicateKey => InvalidValueReason::DuplicateKey,
-            canon::CanonError::OutOfRange => InvalidValueReason::OutOfRange,
-            canon::CanonError::TooDeep => InvalidValueReason::TooDeep,
-            canon::CanonError::NotAnAttribute => InvalidValueReason::NotAnAttribute,
-        }
     }
 }
 
@@ -2161,6 +2185,7 @@ mod tests {
     // The value index (AVET)
     // ------------------------------------------------------------------
 
+    mod attr_lines;
     mod value;
 
     // ------------------------------------------------------------------

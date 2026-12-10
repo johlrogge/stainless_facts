@@ -250,6 +250,18 @@ impl<V, S> LiveSet<V, S> {
         self.live.iter()
     }
 
+    /// Every live value, in first-assert order, as a slice.
+    #[cfg_attr(not(feature = "index"), allow(dead_code))]
+    pub(crate) fn as_slice(&self) -> &[Live<V, S>] {
+        &self.live
+    }
+
+    /// The `seq` the next assert takes.
+    #[cfg_attr(not(feature = "index"), allow(dead_code))]
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     /// The most recently asserted live value: the one with the greatest
     /// [`last`](Live::last) stamp. A redundant re-assert counts as an assert.
     pub fn latest(&self) -> Option<&Live<V, S>> {
@@ -330,6 +342,34 @@ impl<V: Eq, S> LiveSet<V, S> {
             },
         );
         Asserted::New
+    }
+
+    /// A set from stored parts: the live values with their stamps, in
+    /// first-assert order, and the `seq` of the next assert. Checked:
+    /// sorted strictly by `first`, `first <= last` (also by `seq`), every
+    /// `seq` below `next_seq`, the `first` seqs distinct, and no value
+    /// twice.
+    #[cfg_attr(not(feature = "index"), allow(dead_code))]
+    pub(crate) fn from_parts(live: Vec<Live<V, S>>, next_seq: u64) -> Result<Self, &'static str> {
+        if !live.windows(2).all(|w| w[0].first < w[1].first) {
+            return Err("live values not sorted by their first assert");
+        }
+        let mut seqs = std::collections::BTreeSet::new();
+        for (i, value) in live.iter().enumerate() {
+            if value.first > value.last || value.first.seq > value.last.seq {
+                return Err("live value asserted last before first");
+            }
+            if value.last.seq >= next_seq {
+                return Err("live value stamped at or past the next seq");
+            }
+            if !seqs.insert(value.first.seq) {
+                return Err("live values share a seq");
+            }
+            if live[..i].iter().any(|other| other.value == value.value) {
+                return Err("live value listed twice");
+            }
+        }
+        Ok(Self { live, next_seq })
     }
 
     /// Retract `value`: cancel the live value equal to it, if any.

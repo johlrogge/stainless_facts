@@ -715,7 +715,7 @@ for fact in lines {
 
 Unlike `EntityIndex`, the reverse index is not V-blind: it reads the entity and the attribute's tag of each line (`peek_entity_and_tag`) and skips lines whose tag is not in `RefSchema::REF_TAGS`. A ref-tagged line is decoded; one that does not decode is listed by `skipped()`. So refs inside unknown attributes (`Attr::Unknown`) are invisible until you upgrade to a reader that knows them; the index then rebuilds.
 
-The sidecar records the entity type, the value type, the sorted ref tags and `RefSchema::SCHEMA_VERSION`. A sidecar for others is not loaded (`IndexError::HeaderMismatch`, or `EntityTypeMismatch` for the entity type) and `open_or_build` rebuilds. Bump `SCHEMA_VERSION` (default `0`) when what a ref attribute's payload means changes while its tag and the value type's name stay the same, for example a ref that moves to another field. A payload that old lines no longer decode with needs no bump: the first `update` after a `load` re-checks the skipped lines, and if one now decodes the index is rebuilt with `Staleness::SchemaChanged`. Truncated, Replaced and Moved are as for `EntityIndex`, with the same cheap-not-exhaustive check.
+The sidecar records the entity type, the value type, the sorted ref tags and `SchemaVersion::SCHEMA_VERSION` (`ReverseIndex` needs your value type to implement `SchemaVersion`; an empty `impl` will do). A sidecar for others is not loaded (`IndexError::HeaderMismatch`, or `EntityTypeMismatch` for the entity type) and `open_or_build` rebuilds. Bump `SCHEMA_VERSION` (default `0`) when what a ref attribute's payload means changes while its tag and the value type's name stay the same, for example a ref that moves to another field. A payload that old lines no longer decode with needs no bump: the first `update` after a `load` re-checks the skipped lines, and if one now decodes the index is rebuilt with `Staleness::SchemaChanged`. Truncated, Replaced and Moved are as for `EntityIndex`, with the same cheap-not-exhaustive check.
 
 Pruning needs nothing special: a prune rewrites the stream, the check sees it, and the next `update` or `open_or_build` rebuilds.
 
@@ -734,16 +734,19 @@ let (entity, tag): (String, String) = stainless_facts::peek_entity_and_tag(&line
 ```rust
 use stainless_facts::index::ValueIndex;
 
+// `Value` derives `Eq` and `Hash`, and implements `stainless_facts::SchemaVersion`
+// (an empty `impl` will do).
 // Load `data.facts.avet` and update it, or build it, for two attributes;
 // saves it if anything changed.
-let (index, opened) = ValueIndex::<Entity>::open_or_build(store.path(), ["Isrc", "ContentHash"])?;
+let (index, opened) =
+    ValueIndex::<Entity, Value, String>::open_or_build(store.path(), ["Isrc", "ContentHash"])?;
 
 // Which track has this ISRC now? The value is the attribute's payload.
 for holder in index.holders("Isrc", "USRC17607839")? {
     // holder.entity: &Entity   holder.live: bool   holder.positions: &[StreamPosition]
 }
 
-// Or look up by a whole attribute. Integers wider than 64 bits stay exact.
+// Or look up by a whole value. Integers wider than 64 bits stay exact.
 let tracks: Vec<&Entity> = index.holders_of(&Value::ContentHash(hash))?.map(|h| h.entity).collect();
 
 // Everyone who ever had it, including retracted values.
@@ -753,41 +756,38 @@ let ever = index.history("Isrc", "USRC17607839")?.count();
 assert!(matches!(index.holders("Title", "Song"), Err(IndexError::NotIndexed { .. })));
 ```
 
-`holders` lists the live holders (the last line with that entity, tag and value is an Assert, as in ADR-001) and `history` all of them, both in first-appearance order; `holders_of` and `history_of` take a whole attribute that serializes as `{"t": .., "v": ..}`. A value with no canonical form (see below) is `IndexError::InvalidValue`, whose `reason` says why. serde_json writes a non-finite float as `null`, so `holders("Score", &f64::NAN)` looks up `null`. `values(tag)` lists the distinct values of a tag as canonical JSON, and `tags()` the opted-in tags, sorted. `Holder` is `#[non_exhaustive]`: read its fields, and use `..` to destructure. `sidecar_path` gives `<stream>.avet`, `load` takes the tags as `open_or_build` does, and `save`, `update`, `end`, `indexed` and `skipped` work as for `EntityIndex`.
+`holders` lists the live holders (the last line with that entity and value is an Assert, as in ADR-001) and `history` all of them, both in first-appearance order. `holders(tag, &payload)` decodes `{"t": tag, "v": payload}` as a line's attribute is decoded, so `tag` may be a serde alias and a payload your value type does not take is looked up as the unknown attribute it is (this assumes an adjacently tagged value type, `#[serde(tag = "t", content = "v")]`; for one tagged otherwise, use `holders_of`); `holders_of` and `history_of` take a whole value, and `holders_of_attr` and `history_of_attr` an `Attr<V>` as a reader decoded it. A payload that does not serialize, or does not decode as an attribute, is `IndexError::InvalidValue`, whose `reason` says why. serde_json writes a non-finite float as `null`, so `holders("Score", &f64::NAN)` looks up `null`. `values(tag)` lists the distinct values of a tag (`HeldValue`: the value as a reader decodes it, a `&Attr<V>`, and its holders), and `tags()` the opted-in tags, sorted. An opted-in tag that is only an alias has no values. `Holder` and `HeldValue` are `#[non_exhaustive]`: read their fields, and use `..` to destructure. `sidecar_path` gives `<stream>.avet`, `load` takes the tags as `open_or_build` does, and `save`, `update`, `end`, `indexed` and `skipped` work as for `EntityIndex`.
 
-### Values without a value type
+### Agreeing with the reader
 
-The value index is V-blind: it has only the entity type, and never decodes a value with your value type, so it indexes attributes your reader does not know too. It identifies a value by a canonical JSON encoding of the attribute's `v`, computed from the line's raw text:
+The value and attribute indexes answer as a reader of the stream does: decode each line as an `OpenFact<E, V, S>`, keep the lines it accepts, and fold each entity's attribute into a `LiveSet`. A value is live on an entity in the index exactly when it is in that `LiveSet`. So both take your entity, value and provenance types, `ValueIndex<E, V, S>` and `AttributeIndex<E, V, S>`, with `V: Serialize + DeserializeOwned + Eq + Hash + Clone + SchemaVersion`:
 
-- whitespace removed, object keys sorted, strings decoded and re-encoded;
-- an integer keeps its exact digits, also beyond 64 bits, so two `u128` ids never collide;
-- any other number is the nearest `f64`, so `1.0` and `1` are one value, and `-0.0` is `0`;
-- a number beyond the range of `f64`, integer or not, has no canonical form, as serde_json does not read it either;
-- a missing `v` (a unit variant, `{"t":"Flag"}`) is the same value as `"v":null`;
-- keys of the attribute besides `t` and `v` are ignored, as serde's adjacently tagged enums ignore them.
-
-For a known attribute this can differ from your value type's `Eq`, in both directions: a field serde ignores makes two values out of one, and a `serde_json::Value` payload tells `1` from `1.0` while the index does not, so the index's live set can be a subset or a superset of a fold's. Values written by one value type are not affected. This is the conflation ADR-004 describes. The identity also includes the literal tag: a variant your value type reads under several names (serde's `alias`, or a `rename` that kept the old name as an alias) is one attribute to a reader but one tag per name to the index, so an Assert under `"ISRC"` and a Retract under `"Isrc"` leave the value live under `"ISRC"` in the index while a fold has it retracted. An `OpenFact` reader also rejects a few lines the index takes: an attribute your value type does not know must have no keys besides `t` and `v`, and a `u128` payload written with `v` before `t` does not decode as your value type (serde buffers it without 128-bit integers), so the reader takes it as unknown with the nearest `f64`.
+- A line the reader rejects is listed by `skipped()`: one that does not parse, whose entity, timestamp, provenance or operation does not decode, or whose attribute is neither a value of `V` nor an unknown attribute (an object with a string `t`, an optional `v` and no other key). Each line is decoded with the reader's own code path, so the lines accepted are exactly the reader's.
+- Values are told apart by `Attr<V>`'s own `Eq`, as a `LiveSet` tells them apart: `V`'s `Eq` for a value of `V`, `serde_json::Value`'s for an unknown attribute's `v`. So serde's aliases, extra keys of an adjacently tagged attribute, the sequence form `["Isrc", "US1"]`, a `v` written before its `t`, a set listed in another order and a field left out for its default all mean what they mean to the reader: an Assert under `"ISRC"` and a Retract under `"Isrc"` cancel each other. As for a `LiveSet`, `V` must be `Eq`, and also `Hash`: a value type with a `f64` or a `HashSet` field does not compile with these indexes, rather than give answers that differ from the reader's (use a `BTreeSet`, or an ordered float wrapper).
+- An attribute's tag is the `t` of its serialized form. The tags you opt in are serialized names: opting in an alias matches nothing, and lines written under an alias are indexed under the name `V` serializes.
+- The sidecar stores every value, of `V` or unknown, as the attribute text of the line it was first read from, and decodes it back on `load` as the reader does, so it is exactly what the reader read whatever `V`'s serialization does (a `skip_serializing` field another writer set, a float that does not read back exactly). `V` is serialized only to learn a value's tag. A value of `V` with no tag (it does not serialize as an object with a string `t`, a bug in the value type such as an untagged variant) is never skipped silently by the attribute index: `build` and `update` fail with `IndexError::UnindexableLine` at its position. The value index ignores such a line, as it cannot be under an opted-in tag.
 
 ### What it sees and when it rebuilds
 
-It reads the entity and the attribute's tag of each line (`peek_entity_and_tag`) and skips lines whose tag is not opted in. A line of an opted-in tag is decoded (entity, attribute, timestamp and operation, but not the provenance); one that does not decode, whose attribute has `t` or `v` twice, or whose value has no canonical form (an object with a key twice, a number beyond `f64`, nesting deeper than 128), is listed by `skipped()`. An attribute in serde's sequence form, `["Isrc", "US…"]`, is classified by its tag the same way and indexed like `{"t":"Isrc","v":"US…"}`. An attribute object with `t` twice is skipped whatever the tags, since they may be opted in.
+The sidecar records the entity, value and provenance types (`type_name`), `SchemaVersion::SCHEMA_VERSION`, the sorted opted-in tags, the version of this crate's decoding (`decode_version`) and, as a safety net against serde_json features changing how numbers and keys are read, the round trip of a fixed JSON sample (`probe`). A sidecar for others is not loaded (`IndexError::HeaderMismatch`, or `EntityTypeMismatch` for the entity type) and `open_or_build` rebuilds, so changing the tags you pass rebuilds the index once.
 
-The sidecar records the entity type, the sorted opted-in tags, the version of the canonical encoding (`canon_version`) and, as a safety net, the canonical encoding of a fixed set of sample values (`canon`). A sidecar for other tags, or written by a build that encodes values differently, is not loaded (`IndexError::HeaderMismatch`, or `EntityTypeMismatch` for the entity type) and `open_or_build` rebuilds, so changing the tags you pass rebuilds the index once. Truncated, Replaced and Moved are as for `EntityIndex`, and a skipped line that now classifies (the entity type widened, or this build reads more of a line) rebuilds with `SchemaChanged`. Pruning needs nothing special.
+`load` decodes every stored value's line text again, as the reader does: a field added with a default needs nothing, and a stored value that now decodes differently (a variant removed, a payload type changed, an alias removed, a variant renamed with its old name kept as an alias, so that the value is now under another tag, an unknown attribute that `V` now knows) or now equals another stored value fails the load with `Staleness::SchemaChanged`, so `open_or_build` rebuilds without a version bump. The index also records the lines it read as attributes `V` does not know, opted in or not. The first `update` after a `load` re-checks them with the skipped lines: if one now decodes as a value of `V`, or a skipped line is now accepted, the index is rebuilt with `Staleness::SchemaChanged`. So adding a variant to your value type needs nothing. A change in place (same type name) that makes a line read differently while every stored value still decodes the same does need a bump of `SCHEMA_VERSION` (default `0`) in your `impl SchemaVersion`, or deleting the sidecar: a value that means something else, an alias removed or a field added (the old type ignored it, the new one reads it) that a line other than a stored value's first carries, or an entity or provenance type whose `Deserialize` rejects lines it accepted. Truncated and Replaced are as for `EntityIndex`; there is no read path, so no `Moved`. Pruning needs nothing special.
 
 ## Attribute index (`index` feature)
 
-`AttributeIndex` answers "which entities have this attribute?" without scanning the stream: every track with a content hash, every entity with a pending purchase, every unknown attribute an older reader left behind. For every attribute, by tag, it lists the entities seen with it, the values live on each now, and the positions of their lines. Unlike the value index there is nothing to opt in: every attribute is indexed, but only the live values are kept, so the sidecar grows with the current state and the number of lines, not with every value ever written. It is built, updated, checked and saved like the entity index, in `<stream>.aevt`.
+`AttributeIndex` answers "which entities have this attribute?" without scanning the stream: every track with a content hash, every entity with a pending purchase, every unknown attribute an older reader left behind. For every attribute, by tag, it lists the entities seen with it, the values live on each now, and the positions of their lines. Unlike the value index there is nothing to opt in: every attribute is indexed, but only the live values are kept, so the sidecar grows with the current state and the number of lines, not with every value ever written. It is built, updated, checked and saved like the entity index, in `<stream>.aevt`, and agrees with the reader as the value index does (see [Agreeing with the reader](#agreeing-with-the-reader)).
 
 ```rust
 use stainless_facts::index::AttributeIndex;
 
 // Load `data.facts.aevt` and update it, or build it; saves it if anything changed.
-let (index, opened) = AttributeIndex::<Entity>::open_or_build(store.path())?;
+let (index, opened) = AttributeIndex::<Entity, Value, String>::open_or_build(store.path())?;
 
 // Which entities have a content hash now?
 for holding in index.entities_with("ContentHash") {
     // holding.entity: &Entity   holding.live: bool   holding.positions: &[StreamPosition]
-    let hashes: Vec<&str> = index.live_values("ContentHash", holding.entity).collect(); // canonical JSON
+    // The live values as a reader decodes them, in the order of its LiveSet.
+    let hashes: Vec<&Attr<Value>> = index.live_values("ContentHash", holding.entity).collect();
 }
 
 // Everyone who ever had one, including entities whose values were all retracted.
@@ -798,11 +798,11 @@ let hashed = index.has("ContentHash", &track);
 let attrs: Vec<&str> = index.attributes_of(&track).collect();
 ```
 
-`entities_with` lists the entities that have the attribute now (at least one value is live: the last line with that entity, tag and value is an Assert, as in ADR-001) and `history` every entity seen with it, both in first-appearance order. An Assert of a value already live and a Retract of a value that is not live change nothing but the positions. `live_values` gives the live values of one entity as canonical JSON, in the log order of the Assert that made each live (a value retracted and asserted again moves to the end), and `has` whether there are any. That is line order, not timestamp order: a `LiveSet` lists values by the timestamp of their first Assert, so a backdated Assert comes earlier there. `attributes_of` lists the tags an entity has now, from memory, one lookup per distinct tag. `tags()` lists every tag seen, in first-appearance order. A tag that never appeared is simply empty: every tag is indexed, so there is no `NotIndexed` here. `Holding` is `#[non_exhaustive]`: read its fields, and use `..` to destructure. `sidecar_path` gives `<stream>.aevt`, and `load`, `save`, `update`, `end`, `indexed` and `skipped` work as for `EntityIndex`.
+`entities_with` lists the entities that have the attribute now (at least one value is live: the last line with that entity and value is an Assert, as in ADR-001) and `history` every entity seen with it, both in first-appearance order. An Assert of a value already live and a Retract of a value that is not live change nothing but the positions. `live_values` gives the live values of one entity (`&Attr<V>`, as a reader decodes them) in exactly the order `LiveSet::iter` gives for a fold of the same lines: by the timestamp of the Assert that made each live, then log order, so a backdated Assert comes first. `has` says whether there are any. `attributes_of` lists the tags an entity has now, from memory, one lookup per distinct tag. `tags()` lists every serialized tag seen, in first-appearance order. A tag that never appeared is simply empty: every tag is indexed, so there is no `NotIndexed` here. `Holding` is `#[non_exhaustive]`: read its fields, and use `..` to destructure. `sidecar_path` gives `<stream>.aevt`, and `load`, `save`, `update`, `end`, `indexed` and `skipped` work as for `EntityIndex`.
 
 ### What it sees and when it rebuilds
 
-Like the value index it is V-blind and identifies a value by the same canonical JSON encoding of the attribute's `v` (see [Values without a value type](#values-without-a-value-type)), with the same conflation caveats. Every line is decoded (entity, attribute, timestamp and operation, but not the provenance); one that does not decode, whose attribute is neither an object with a string `t` nor a pair `[tag, v]`, has `t` or `v` twice, or whose value has no canonical form, is listed by `skipped()`. The sidecar records the entity type, `canon_version` and the `canon` probe; a sidecar written by a build that encodes values differently is not loaded (`IndexError::HeaderMismatch`, or `EntityTypeMismatch` for the entity type) and `open_or_build` rebuilds. Truncated, Replaced and Moved are as for `EntityIndex`, and a skipped line that now classifies rebuilds with `SchemaChanged`. Pruning needs nothing special.
+As for the value index: the sidecar records the entity, value and provenance types, `SchemaVersion::SCHEMA_VERSION`, `decode_version` and the `probe` (but no tags), and a sidecar for others is rebuilt; `load` decodes the stored live values again and fails with `SchemaChanged` if one no longer decodes; and a variant added to your value type rebuilds with `SchemaChanged` on the first `update` after a `load` (or at the `load`, if a value it now decodes is live). The same changes need a `SCHEMA_VERSION` bump. Truncated and Replaced are as for `EntityIndex`; there is no read path, so no `Moved`. Pruning needs nothing special.
 
 ## Pruning
 

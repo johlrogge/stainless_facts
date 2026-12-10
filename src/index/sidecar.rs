@@ -7,7 +7,7 @@
 //! [`Sidecar`] does the rest. Nothing here is public: the public index
 //! types are newtypes over a `Sidecar`.
 
-use super::{IndexError, Opened, Saved, Staleness, Unusable, Update};
+use super::{IndexError, InvalidValueReason, Opened, Saved, Staleness, Unusable, Update};
 use crate::io::{atomic, lines_at, LineCursor, ReadError};
 use crate::StreamPosition;
 use serde::de::{self, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -71,6 +71,10 @@ pub(crate) enum Class<L> {
     /// The line cannot be classified; its position is recorded in
     /// `skipped` and re-checked after a load.
     Skipped,
+    /// The line is this index's business but cannot be placed (a value
+    /// with no serialized tag): the scan fails with
+    /// [`IndexError::UnindexableLine`].
+    Unindexable(InvalidValueReason),
 }
 
 /// One kind of sidecar index. Implemented by the type of the index's
@@ -122,8 +126,25 @@ pub(crate) trait IndexKind: Serialize + Sized {
     fn check_entries(&self, end: StreamPosition) -> Result<HashSet<StreamPosition>, &'static str>;
 
     /// Why the index is stale when the skipped line at `at` now
-    /// classifies as something other than [`Class::Skipped`].
+    /// classifies as something other than [`Class::Skipped`], or the line
+    /// at an [`unknown_positions`](Self::unknown_positions) position no
+    /// longer reads as unknown.
     fn rechecked(at: StreamPosition) -> Staleness;
+
+    /// Positions of lines the kind read as an attribute the value type
+    /// does not know, ascending: re-checked after a load, like the skipped
+    /// lines, so that a value type that learned the attribute rebuilds the
+    /// index. None by default.
+    fn unknown_positions(&self) -> &[StreamPosition] {
+        &[]
+    }
+
+    /// Whether `line`, at one of the
+    /// [`unknown_positions`](Self::unknown_positions), still reads as an
+    /// attribute the value type does not know.
+    fn still_unknown(&self, _line: &[u8]) -> bool {
+        true
+    }
 }
 
 /// A sidecar index of kind `K`: its entries plus what every kind keeps.
@@ -591,18 +612,29 @@ impl<K: IndexKind> Sidecar<K> {
         Ok(file)
     }
 
-    /// The first skipped line that no longer classifies as skipped, if any.
+    /// The first skipped line that no longer classifies as skipped, or
+    /// line at an unknown position that no longer reads as unknown, if any.
     fn recheck_skipped(&self, file: &File) -> io::Result<Option<Staleness>> {
         let mut reader = BufReader::new(file);
         let changed = lines_at(&mut reader, &self.skipped, |line| {
             Ok(!matches!(self.entries.classify(line), Class::Skipped))
         })?;
-        Ok(self
+        let skipped = self
             .skipped
             .iter()
             .zip(changed)
             .find(|(_, changed)| matches!(changed, Ok(true)))
-            .map(|(&at, _)| K::rechecked(at)))
+            .map(|(&at, _)| at);
+        let unknown = self.entries.unknown_positions();
+        let changed = lines_at(&mut reader, unknown, |line| {
+            Ok(!self.entries.still_unknown(line))
+        })?;
+        let unknown = unknown
+            .iter()
+            .zip(changed)
+            .find(|(_, changed)| matches!(changed, Ok(true)))
+            .map(|(&at, _)| at);
+        Ok(skipped.into_iter().chain(unknown).min().map(K::rechecked))
     }
 
     /// Add the complete lines from `end` up to (about) `len`. Returns the
@@ -628,9 +660,13 @@ impl<K: IndexKind> Sidecar<K> {
                 break;
             };
             let (start, line) = line?;
+            let at = StreamPosition::from_offset(start);
             match self.entries.classify(line) {
                 Class::Irrelevant => {}
-                class => lines.push((StreamPosition::from_offset(start), class)),
+                Class::Unindexable(reason) => {
+                    return Err(IndexError::UnindexableLine { at, reason });
+                }
+                class => lines.push((at, class)),
             }
         }
         let end = cursor.position();
@@ -647,7 +683,7 @@ impl<K: IndexKind> Sidecar<K> {
                     self.entries.apply(at, line);
                     indexed += 1;
                 }
-                Class::Irrelevant => {}
+                Class::Irrelevant | Class::Unindexable(_) => {}
                 Class::Skipped => {
                     self.skipped.push(at);
                     skipped += 1;

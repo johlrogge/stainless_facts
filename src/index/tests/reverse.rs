@@ -40,6 +40,7 @@ enum RefAttr {
     Link,
 }
 
+impl crate::SchemaVersion for Val {}
 impl RefSchema<Id> for Val {
     type Attr = RefAttr;
     const REF_TAGS: &'static [&'static str] = &["Part", "PartAt", "Link", "MaybeLink"];
@@ -81,6 +82,7 @@ enum Val2 {
     Label(String),
 }
 
+impl crate::SchemaVersion for Val2 {}
 impl RefSchema<Id> for Val2 {
     type Attr = RefAttr;
     const REF_TAGS: &'static [&'static str] = &["Link", "MaybeLink", "Part", "PartAt"];
@@ -113,6 +115,7 @@ enum Val3 {
     Label(String),
 }
 
+impl crate::SchemaVersion for Val3 {}
 impl RefSchema<Id> for Val3 {
     type Attr = RefAttr;
     const REF_TAGS: &'static [&'static str] = <Val as RefSchema<Id>>::REF_TAGS;
@@ -143,6 +146,7 @@ enum WideVal {
     Label(String),
 }
 
+impl crate::SchemaVersion for WideVal {}
 impl RefSchema<Wide> for WideVal {
     type Attr = RefAttr;
     const REF_TAGS: &'static [&'static str] = <Val as RefSchema<Id>>::REF_TAGS;
@@ -167,10 +171,13 @@ macro_rules! val_variant {
         #[serde(transparent)]
         struct $name(Val);
 
+        impl crate::SchemaVersion for $name {
+            const SCHEMA_VERSION: u32 = $version;
+        }
+
         impl RefSchema<Id> for $name {
             type Attr = RefAttr;
             const REF_TAGS: &'static [&'static str] = $tags;
-            const SCHEMA_VERSION: u32 = $version;
 
             fn ref_target(&self) -> Option<(RefAttr, &Id)> {
                 self.0.ref_target()
@@ -398,6 +405,7 @@ enum NamedVal {
     Name(String),
 }
 
+impl crate::SchemaVersion for NamedVal {}
 impl RefSchema<String> for NamedVal {
     type Attr = RefAttr;
     const REF_TAGS: &'static [&'static str] = &["Part"];
@@ -521,8 +529,8 @@ fn a_ref_in_sequence_form_is_indexed_like_ref_index_sees_it() {
 
 #[test]
 fn schema_version_defaults_to_zero() {
-    assert_eq!(<Val as RefSchema<Id>>::SCHEMA_VERSION, 0);
-    assert_eq!(<ValV1 as RefSchema<Id>>::SCHEMA_VERSION, 1);
+    assert_eq!(<Val as crate::SchemaVersion>::SCHEMA_VERSION, 0);
+    assert_eq!(<ValV1 as crate::SchemaVersion>::SCHEMA_VERSION, 1);
 }
 
 #[test]
@@ -911,7 +919,7 @@ fn load_edited_as<V>(
     edit: impl FnOnce(&mut serde_json::Value),
 ) -> Result<ReverseIndex<Id, V>, IndexError>
 where
-    V: RefSchema<Id> + Serialize + serde::de::DeserializeOwned + Eq + Clone,
+    V: RefSchema<Id> + crate::SchemaVersion + Serialize + serde::de::DeserializeOwned + Eq + Clone,
 {
     let (_dir, path, _) = mixed_stream();
     let index = Index::build(&path).unwrap();
@@ -1101,7 +1109,7 @@ fn header_mismatch_and_schema_changed_display_readably() {
     );
     assert_eq!(
         Staleness::SchemaChanged { at: pos(9) }.to_string(),
-        "the skipped line at byte 9 is no longer skipped, so the schema changed"
+        "the line at byte 9 is read differently than when it was indexed, so the schema changed"
     );
     assert_eq!(
         Staleness::Moved { at: pos(9) }.to_string(),
@@ -1155,7 +1163,7 @@ fn open_or_build_builds_saves_and_then_updates() {
 fn load_as<E2, V2>(stream: &Path) -> ReverseIndex<E2, V2>
 where
     E2: Serialize + serde::de::DeserializeOwned + Eq + std::hash::Hash + Clone,
-    V2: RefSchema<E2> + Serialize + serde::de::DeserializeOwned + Eq + Clone,
+    V2: RefSchema<E2> + crate::SchemaVersion + Serialize + serde::de::DeserializeOwned + Eq + Clone,
 {
     let sidecar = Index::sidecar_path(stream);
     Index::build(stream).unwrap().save(&sidecar).unwrap();
@@ -1935,6 +1943,7 @@ enum BigVal {
     Part(BigId),
 }
 
+impl crate::SchemaVersion for BigVal {}
 impl RefSchema<BigId> for BigVal {
     type Attr = RefAttr;
     const REF_TAGS: &'static [&'static str] = &["Part"];

@@ -5,7 +5,7 @@ use super::sidecar::{check_entity_type, check_field, read_verified, Class, Index
 use super::{IndexError, Opened, Staleness, Update};
 use crate::codec::{peek_entity_and_tag_bytes, peek_entity_bytes};
 use crate::io::ReadError;
-use crate::{Fact, Operation, Owner, RefKind, RefSchema, StreamPosition};
+use crate::{Fact, Operation, Owner, RefKind, RefSchema, SchemaVersion, StreamPosition};
 use chrono::{DateTime, Utc};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize, Serializer};
@@ -160,7 +160,7 @@ fn ref_tags<E, V: RefSchema<E>>() -> Vec<&'static str> {
 impl<E, V> IndexKind for Vaet<E, V>
 where
     E: Serialize + DeserializeOwned + Eq + Hash + Clone,
-    V: RefSchema<E> + Serialize + DeserializeOwned + Eq + Clone,
+    V: RefSchema<E> + SchemaVersion + Serialize + DeserializeOwned + Eq + Clone,
 {
     const FORMAT: &'static str = "stainless-facts/reverse-index";
     const VERSION: u64 = 1;
@@ -489,7 +489,9 @@ impl<'a, E, V: RefSchema<E>> Referrer<'a, E, V> {
 /// The stream is checked as for an [`EntityIndex`](crate::EntityIndex) (see
 /// [Staleness](crate::index#staleness)). The sidecar also records the value
 /// type (by [`std::any::type_name`]), the sorted ref tags and
-/// [`RefSchema::SCHEMA_VERSION`]; a sidecar for others is not loaded
+/// [`SchemaVersion::SCHEMA_VERSION`](crate::SchemaVersion::SCHEMA_VERSION)
+/// (so the value type implements [`SchemaVersion`](crate::SchemaVersion)
+/// too); a sidecar for others is not loaded
 /// ([`IndexError::HeaderMismatch`]), so
 /// [`open_or_build`](Self::open_or_build) rebuilds. The first
 /// [`update`](Self::update) after a [`load`](Self::load) also re-checks the
@@ -523,6 +525,8 @@ impl<'a, E, V: RefSchema<E>> Referrer<'a, E, V> {
 ///     Entry,
 ///     Track,
 /// }
+///
+/// impl stainless_facts::SchemaVersion for Value {}
 ///
 /// impl RefSchema<u64> for Value {
 ///     type Attr = Ref;
@@ -597,7 +601,7 @@ impl<E: fmt::Debug, V: RefSchema<E> + fmt::Debug> fmt::Debug for ReverseIndex<E,
 impl<E, V> ReverseIndex<E, V>
 where
     E: Serialize + DeserializeOwned + Eq + Hash + Clone,
-    V: RefSchema<E> + Serialize + DeserializeOwned + Eq + Clone,
+    V: RefSchema<E> + SchemaVersion + Serialize + DeserializeOwned + Eq + Clone,
 {
     /// Index the whole stream at `stream`. A missing stream is indexed as
     /// empty.

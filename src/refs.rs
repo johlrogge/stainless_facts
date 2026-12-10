@@ -204,16 +204,6 @@ pub trait RefSchema<E> {
     /// the tag of every value for which `ref_target()` is `Some`.
     const REF_TAGS: &'static [&'static str];
 
-    /// The version of this schema's ref attributes, `0` unless set.
-    ///
-    /// Indexes derived from refs, such as the reverse index (with the
-    /// `index` feature), record it and are rebuilt when it changes. Bump it
-    /// when what a ref attribute's payload means changes without its tag or
-    /// the value type's name changing, for example when a ref moves to
-    /// another field of the payload. A payload that older lines no longer
-    /// decode with is caught without a bump.
-    const SCHEMA_VERSION: u32 = 0;
-
     /// The ref attribute and the referenced entity, if this value is a ref.
     ///
     /// One value references at most one target.

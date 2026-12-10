@@ -75,8 +75,9 @@ pub mod index;
 #[cfg(feature = "index")]
 #[cfg_attr(docsrs, doc(cfg(feature = "index")))]
 pub use index::{
-    read_subtree, AttributeIndex, EntityIndex, Holder, Holding, IndexError, InvalidValueReason,
-    Opened, Referrer, ReverseIndex, Saved, Staleness, Subtree, Unusable, Update, ValueIndex,
+    read_subtree, AttributeIndex, EntityIndex, HeldValue, Holder, Holding, IndexError,
+    InvalidValueReason, Opened, Referrer, ReverseIndex, Saved, Staleness, Subtree, Unusable,
+    Update, ValueIndex,
 };
 
 // Async I/O - only with tokio feature. `AsyncFactStore` reports errors as
@@ -272,6 +273,39 @@ impl<'de, V: DeserializeOwned> Deserialize<'de> for Attr<V> {
 
 /// A fact whose attribute may be unknown to this reader; see [`Attr`].
 pub type OpenFact<E, V, S> = Fact<E, Attr<V>, S>;
+
+/// The version of a value type's schema, for what is derived from it and
+/// persisted.
+///
+/// Implement it on your value enum `V` (`impl SchemaVersion for Value {}`
+/// keeps the default version `0`). The indexes that decode values and
+/// persist what they decoded (the reverse, value and attribute indexes,
+/// with the `index` feature) record
+/// [`SCHEMA_VERSION`](Self::SCHEMA_VERSION) in their sidecars and are
+/// rebuilt when it changes.
+pub trait SchemaVersion {
+    /// The version of this value type's schema, `0` unless set.
+    ///
+    /// Bump it when what lines already written mean changes in a way the
+    /// indexes cannot see without the value type's name changing: a ref
+    /// moved to another field, a payload that still decodes but means
+    /// something else, and so on. Adding a variant, or a field with a
+    /// default, needs no bump: the indexes re-check what they read as
+    /// unknown attributes, and re-decode the values they stored, after a
+    /// load. A variant removed, or a payload that no longer decodes, is
+    /// found that way too.
+    ///
+    /// A change in place (same type name) that makes a line read
+    /// differently while every stored value still decodes as before needs
+    /// a bump, or deleting the sidecars: a [`Deserialize`] of the entity or
+    /// provenance type that rejects lines it accepted, an alias removed
+    /// from the value type, or a field added that lines already written
+    /// carry (a field the old type ignored and the new one reads). The
+    /// value and attribute indexes store each value as its first line
+    /// wrote it, so they catch an alias removed or a field added on that
+    /// line themselves; only later lines of a value need the bump.
+    const SCHEMA_VERSION: u32 = 0;
+}
 
 /// Trait for aggregating facts into domain-specific data structures.
 ///

@@ -1,20 +1,21 @@
 //! The value index (AVET): attribute and value to the entities holding it
 //! and the positions of their lines, for opted-in attributes only.
 
-use super::blind::{decode_line, raw, BlindLine, CanonFields};
-use super::canon::{self, CanonError};
-use super::sidecar::{check_entity_type, check_field, Class, IndexKind, Sidecar};
+use super::attr_line::{
+    attr_tag, decode_line, payload_attr, restore_key, schema_changed, AttrLine, DecodeFields, Key,
+    StoredKey, TypeFields, Undecoded,
+};
+use super::sidecar::{check_field, Class, IndexKind, Sidecar};
 use super::{IndexError, InvalidValueReason, Opened, Staleness, Update};
-use crate::codec::peek_entity_and_tag_bytes;
-use crate::{Operation, StreamPosition};
-use serde::de::{DeserializeOwned, IgnoredAny};
+use crate::{Attr, Operation, SchemaVersion, StreamPosition};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value as JsonValue};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 /// One holder of a value: an entity, whether the value is live on it
@@ -33,93 +34,129 @@ impl<E: Serialize> Serialize for HolderEntry<E> {
     }
 }
 
-/// One value of an attribute, by its canonical JSON, with its holders in
-/// the order they first appear. Stored as `[value, [holder, ..]]`, the
-/// value as the canonical JSON itself.
+/// One value of an attribute with its holders in the order they first
+/// appear. Stored as `[value, known, [holder, ..]]`, the value as the
+/// attribute text of the line it was first read from ([`StoredKey`]).
 #[derive(Clone)]
-pub(crate) struct ValueEntry<E> {
-    key: Box<RawValue>,
+pub(crate) struct ValueEntry<E, V> {
+    key: Key<V>,
     holders: Vec<HolderEntry<E>>,
     /// Entity to its slot in `holders`.
     slot: HashMap<E, usize>,
 }
 
-impl<E: fmt::Debug> fmt::Debug for ValueEntry<E> {
+impl<E: fmt::Debug, V: fmt::Debug> fmt::Debug for ValueEntry<E, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (self.key.get(), &self.holders).fmt(f)
+        (&self.key.attr, &self.holders).fmt(f)
     }
 }
 
 /// `slot` is derived from `holders`, so it is not compared.
-impl<E: PartialEq> PartialEq for ValueEntry<E> {
+impl<E: PartialEq, V: PartialEq> PartialEq for ValueEntry<E, V> {
     fn eq(&self, other: &Self) -> bool {
-        self.key.get() == other.key.get() && self.holders == other.holders
+        self.key == other.key && self.holders == other.holders
     }
 }
 
-impl<E: Serialize> Serialize for ValueEntry<E> {
+impl<E: Serialize, V: Serialize> Serialize for ValueEntry<E, V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        (&self.key, &self.holders).serialize(serializer)
+        (StoredKey(&self.key), self.key.is_known(), &self.holders).serialize(serializer)
     }
 }
 
-/// One attribute, by its tag, with its values in the order they first
-/// appear. Stored as `[tag, [value entry, ..]]`.
+/// One attribute, by its serialized tag, with its values in the order they
+/// first appear. Stored as `[tag, [value entry, ..]]`.
 #[derive(Clone)]
-pub(crate) struct TagEntry<E> {
+pub(crate) struct TagEntry<E, V> {
     pub(super) tag: String,
-    values: Vec<ValueEntry<E>>,
-    /// Canonical value to its slot in `values`.
-    slot: HashMap<String, usize>,
+    values: Vec<ValueEntry<E, V>>,
+    /// Key to its slot in `values`.
+    slot: HashMap<Key<V>, usize>,
 }
 
-impl<E: fmt::Debug> fmt::Debug for TagEntry<E> {
+impl<E: fmt::Debug, V: fmt::Debug> fmt::Debug for TagEntry<E, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         (&self.tag, &self.values).fmt(f)
     }
 }
 
 /// `slot` is derived from `values`, so it is not compared.
-impl<E: PartialEq> PartialEq for TagEntry<E> {
+impl<E: PartialEq, V: PartialEq> PartialEq for TagEntry<E, V> {
     fn eq(&self, other: &Self) -> bool {
         self.tag == other.tag && self.values == other.values
     }
 }
 
-impl<E: Serialize> Serialize for TagEntry<E> {
+impl<E: Serialize, V: Serialize> Serialize for TagEntry<E, V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         (&self.tag, &self.values).serialize(serializer)
     }
 }
 
 /// The entries of a value index: the opted-in tags (its configuration),
-/// and each tag's values and their holders, tags in first-appearance
-/// order. Stored as `[[tag, [[value, [holder, ..]], ..]], ..]`.
-#[derive(Clone)]
-pub(crate) struct Avet<E> {
+/// each tag's values and their holders (tags in first-appearance order),
+/// and the positions of every line read as an attribute `V` does not know.
+/// Stored as `{"attributes": [[tag, [[value, known, [holder, ..]], ..]],
+/// ..], "unknown": [position, ..]}`.
+pub(crate) struct Avet<E, V, S> {
     /// The opted-in tags, sorted and without duplicates.
     tags: Vec<String>,
-    pub(super) entries: Vec<TagEntry<E>>,
+    pub(super) entries: Vec<TagEntry<E, V>>,
     /// Tag to its slot in `entries`.
     slot: HashMap<String, usize>,
+    /// Lines read as unknown attributes, opted in or not, ascending.
+    pub(super) unknown: Vec<StreamPosition>,
+    source: PhantomData<fn() -> S>,
+}
+
+impl<E: Clone, V: Clone, S> Clone for Avet<E, V, S> {
+    fn clone(&self) -> Self {
+        Self {
+            tags: self.tags.clone(),
+            entries: self.entries.clone(),
+            slot: self.slot.clone(),
+            unknown: self.unknown.clone(),
+            source: PhantomData,
+        }
+    }
 }
 
 /// `slot` is derived from `entries`, so it is not compared.
-impl<E: PartialEq> PartialEq for Avet<E> {
+impl<E: PartialEq, V: PartialEq, S> PartialEq for Avet<E, V, S> {
     fn eq(&self, other: &Self) -> bool {
-        self.tags == other.tags && self.entries == other.entries
+        self.tags == other.tags && self.entries == other.entries && self.unknown == other.unknown
     }
 }
 
-impl<E: Eq> Eq for Avet<E> {}
+impl<E: Eq, V: Eq, S> Eq for Avet<E, V, S> {}
 
-impl<E: Serialize> Serialize for Avet<E> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.entries.serialize(serializer)
+impl<E: Serialize, V: Serialize, S> Serialize for Avet<E, V, S> {
+    fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        #[derive(Serialize)]
+        struct Out<'a, T> {
+            attributes: &'a T,
+            unknown: &'a [StreamPosition],
+        }
+        Out {
+            attributes: &self.entries,
+            unknown: &self.unknown,
+        }
+        .serialize(serializer)
     }
 }
 
-impl<E> Avet<E> {
+/// The stored form of the entries.
+#[derive(Deserialize)]
+#[allow(clippy::type_complexity)]
+pub(crate) struct AvetStored<E> {
+    attributes: Vec<(
+        String,
+        Vec<(Box<RawValue>, bool, Vec<(E, bool, Vec<StreamPosition>)>)>,
+    )>,
+    unknown: Vec<StreamPosition>,
+}
+
+impl<E, V, S> Avet<E, V, S> {
     /// Empty entries for the opted-in `tags`.
     fn new(tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let mut tags: Vec<String> = tags.into_iter().map(Into::into).collect();
@@ -129,6 +166,8 @@ impl<E> Avet<E> {
             tags,
             entries: Vec::new(),
             slot: HashMap::new(),
+            unknown: Vec::new(),
+            source: PhantomData,
         }
     }
 
@@ -137,14 +176,16 @@ impl<E> Avet<E> {
     }
 
     /// The values of `tag`; empty if none were seen.
-    fn values(&self, tag: &str) -> &[ValueEntry<E>] {
+    fn values(&self, tag: &str) -> &[ValueEntry<E, V>] {
         self.slot
             .get(tag)
             .map_or(&[], |&slot| self.entries[slot].values.as_slice())
     }
+}
 
-    /// The holders of the value with canonical JSON `key` of `tag`.
-    fn holders(&self, tag: &str, key: &str) -> &[HolderEntry<E>] {
+impl<E, V: Eq + Hash, S> Avet<E, V, S> {
+    /// The holders of the value `key` of `tag`.
+    fn holders(&self, tag: &str, key: &Key<V>) -> &[HolderEntry<E>] {
         let Some(&slot) = self.slot.get(tag) else {
             return &[];
         };
@@ -159,37 +200,35 @@ impl<E> Avet<E> {
 /// The value index's header fields.
 #[derive(Serialize)]
 pub(crate) struct AvetHeader {
-    entity_type: &'static str,
+    #[serde(flatten)]
+    types: TypeFields,
     tags: Vec<String>,
     #[serde(flatten)]
-    canon: CanonFields,
+    decode: DecodeFields,
 }
 
-/// A line as decoded when the tag peek fails: the entity and the attribute
-/// as raw JSON text, with the other three elements skipped unparsed.
-#[derive(Deserialize)]
-struct AttrHead<'a, E>(
-    E,
-    #[serde(borrow)] &'a RawValue,
-    IgnoredAny,
-    IgnoredAny,
-    IgnoredAny,
-);
+/// What the value index extracts from a line.
+pub(crate) enum AvetLine<E, V> {
+    /// A line of an opted-in attribute.
+    Value(AttrLine<E, V>),
+    /// A line of an attribute that is not opted in and that `V` does not
+    /// know: only its position is recorded, for the re-check after a load.
+    Unknown,
+}
 
-impl<E> IndexKind for Avet<E>
+impl<E, V, S> IndexKind for Avet<E, V, S>
 where
     E: Serialize + DeserializeOwned + Eq + Hash + Clone,
+    V: Serialize + DeserializeOwned + Eq + Hash + Clone + SchemaVersion,
+    S: DeserializeOwned,
 {
     const FORMAT: &'static str = "stainless-facts/value-index";
     const VERSION: u64 = 1;
     const SUFFIX: &'static str = ".avet";
 
     type Header = AvetHeader;
-    type Stored = Vec<(
-        String,
-        Vec<(Box<RawValue>, Vec<(E, bool, Vec<StreamPosition>)>)>,
-    )>;
-    type Line = BlindLine<E>;
+    type Stored = AvetStored<E>;
+    type Line = AvetLine<E, V>;
 
     fn emptied(&self) -> Self {
         Self::new(self.tags.iter().cloned())
@@ -197,24 +236,25 @@ where
 
     fn header(&self) -> AvetHeader {
         AvetHeader {
-            entity_type: std::any::type_name::<E>(),
+            types: TypeFields::current::<E, V, S>(),
             tags: self.tags.clone(),
-            canon: CanonFields::current(),
+            decode: DecodeFields::current(),
         }
     }
 
     /// The entity type as for the entity index
-    /// ([`IndexError::EntityTypeMismatch`]), then the tags, the version of
-    /// the canonical encoding and its probe ([`IndexError::HeaderMismatch`]).
+    /// ([`IndexError::EntityTypeMismatch`]), then the value and provenance
+    /// types, the schema version, the tags, the decode version and the
+    /// probe ([`IndexError::HeaderMismatch`]).
     fn check_header(&self, header: &Map<String, JsonValue>) -> Result<(), IndexError> {
-        check_entity_type::<E>(header)?;
+        TypeFields::check::<E, V, S>(header)?;
         check_field(header, "tags", self.tags.clone().into())?;
-        CanonFields::check(header)
+        DecodeFields::check(header)
     }
 
-    fn restored(&self, stored: Self::Stored) -> Result<Self, IndexError> {
+    fn restored(&self, stored: AvetStored<E>) -> Result<Self, IndexError> {
         let mut index = self.emptied();
-        for (tag, values) in stored {
+        for (tag, values) in stored.attributes {
             if !index.opted_in(&tag) {
                 return Err(IndexError::Inconsistent("tag is not opted in"));
             }
@@ -230,17 +270,33 @@ where
                 values: Vec::with_capacity(values.len()),
                 slot: HashMap::with_capacity(values.len()),
             };
-            for (key, holders) in values {
-                if canon::canonical(key.get()).ok().as_deref() != Some(key.get()) {
-                    return Err(IndexError::Inconsistent("value is not canonical"));
+            let mut raws: Vec<String> = Vec::with_capacity(values.len());
+            for (raw, known, holders) in values {
+                // The value's first line, where a schema change is reported.
+                let changed = || {
+                    holders
+                        .first()
+                        .and_then(|holder| holder.2.first().copied())
+                        .map_or(
+                            IndexError::Inconsistent("empty positions list"),
+                            schema_changed,
+                        )
+                };
+                let text = raw.get().to_owned();
+                let Some(key) = restore_key::<V>(raw, known, &entry.tag)? else {
+                    return Err(changed());
+                };
+                if let Some(&slot) = entry.slot.get(&key) {
+                    // One value written twice, or two values the value type
+                    // now reads as one.
+                    return Err(if raws[slot] == text {
+                        IndexError::Inconsistent("value listed twice under one tag")
+                    } else {
+                        changed()
+                    });
                 }
-                if entry
-                    .slot
-                    .insert(key.get().to_owned(), entry.values.len())
-                    .is_some()
-                {
-                    return Err(IndexError::Inconsistent("value listed twice under one tag"));
-                }
+                entry.slot.insert(key.clone(), entry.values.len());
+                raws.push(text);
                 let mut value = ValueEntry {
                     key,
                     holders: Vec::with_capacity(holders.len()),
@@ -264,55 +320,44 @@ where
             }
             index.entries.push(entry);
         }
+        index.unknown = stored.unknown;
         Ok(index)
     }
 
-    /// A line whose tag is not opted in is irrelevant, without decoding
-    /// more than its entity and tag. A line of an opted-in tag is decoded
-    /// (entity, attribute as raw text, timestamp and operation) and its
-    /// `v` canonicalised, other keys of the attribute ignored: if that
-    /// fails it is skipped, and otherwise indexed. A line whose entity does
-    /// not decode as `E`, or that is not a well-formed five-element line,
-    /// is skipped.
-    ///
-    /// If the tag peek fails but the entity decodes, the attribute may be
-    /// in the sequence form `[tag, v]` that serde's adjacently tagged enums
-    /// also accept: its tag is read, and the line classified as above, so
-    /// it is indexed under the same value as `{"t": tag, "v": v}` if its
-    /// tag is opted in. An object with `t` twice is skipped, since its tag
-    /// cannot be told and so may be opted in. Any other attribute (no
-    /// string `t`, not an object or pair) is irrelevant.
-    fn classify(&self, line: &[u8]) -> Class<BlindLine<E>> {
-        let tag: Cow<'_, str> = match peek_entity_and_tag_bytes::<E>(line) {
-            Ok((_, tag)) => tag,
-            Err(_) => {
-                let Ok(AttrHead(_, attr, ..)) =
-                    serde_json::from_slice::<AttrHead<'_, E>>(line.trim_ascii())
-                else {
-                    return Class::Skipped;
-                };
-                match serde_json::from_str::<(String, IgnoredAny)>(attr.get()) {
-                    Ok((tag, _)) => Cow::Owned(tag),
-                    Err(_) if canon::attribute(attr.get()) == Err(CanonError::DuplicateKey) => {
-                        return Class::Skipped;
-                    }
-                    Err(_) => return Class::Irrelevant,
-                }
-            }
-        };
-        if !self.opted_in(&tag) {
-            return Class::Irrelevant;
+    /// Every line is decoded as an [`OpenFact<E, V, S>`](crate::OpenFact)
+    /// reader decodes it: a line the reader rejects is skipped. A line of
+    /// an opted-in (serialized) tag is indexed, a line of another tag that
+    /// `V` does not know only recorded as unknown, and any other line is
+    /// irrelevant. A known value with no serialized tag (a bug in `V`'s
+    /// `Serialize`) cannot be under any opted-in tag, so it is irrelevant
+    /// too: the value index never fails on a line.
+    fn classify(&self, line: &[u8]) -> Class<AvetLine<E, V>> {
+        match decode_line::<E, V, S>(line) {
+            Err(Undecoded::Rejected) => Class::Skipped,
+            Err(Undecoded::NoTag(_)) => Class::Irrelevant,
+            Ok(line) if self.opted_in(&line.tag) => Class::Indexed(AvetLine::Value(line)),
+            Ok(line) if !line.key.is_known() => Class::Indexed(AvetLine::Unknown),
+            Ok(_) => Class::Irrelevant,
         }
-        decode_line(line).map_or(Class::Skipped, Class::Indexed)
     }
 
-    fn apply(&mut self, at: StreamPosition, line: BlindLine<E>) {
-        let BlindLine {
+    fn apply(&mut self, at: StreamPosition, line: AvetLine<E, V>) {
+        let AttrLine {
             entity,
             tag,
             key,
             op,
-        } = line;
+            ..
+        } = match line {
+            AvetLine::Value(line) => line,
+            AvetLine::Unknown => {
+                self.unknown.push(at);
+                return;
+            }
+        };
+        if !key.is_known() {
+            self.unknown.push(at);
+        }
         let live = op == Operation::Assert;
         let slot = match self.slot.get(&tag) {
             Some(&slot) => slot,
@@ -334,7 +379,7 @@ where
                 let slot = entry.values.len();
                 entry.slot.insert(key.clone(), slot);
                 entry.values.push(ValueEntry {
-                    key: raw(key),
+                    key,
                     holders: Vec::new(),
                     slot: HashMap::new(),
                 });
@@ -360,6 +405,13 @@ where
     }
 
     fn check_entries(&self, end: StreamPosition) -> Result<HashSet<StreamPosition>, &'static str> {
+        if !self.unknown.windows(2).all(|w| w[0] < w[1]) {
+            return Err("unknown positions not strictly ascending");
+        }
+        if self.unknown.last().is_some_and(|&last| last >= end) {
+            return Err("unknown position at or past end");
+        }
+        let unknown: HashSet<StreamPosition> = self.unknown.iter().copied().collect();
         let mut indexed = HashSet::new();
         for entry in &self.entries {
             if entry.values.is_empty() {
@@ -382,36 +434,36 @@ where
                         if !indexed.insert(position) {
                             return Err("position under two holders");
                         }
+                        if unknown.contains(&position) == value.key.is_known() {
+                            return Err("unknown positions do not match the values");
+                        }
                     }
                 }
             }
         }
+        indexed.extend(unknown);
         Ok(indexed)
     }
 
-    /// A skipped line that now classifies may mean that the entity type
-    /// changed, but also that this build reads more of a line (a relaxed
-    /// encoding, a timestamp or operation it did not read before), so the
-    /// neutral [`Staleness::SchemaChanged`].
+    /// A skipped line that now classifies, or an unknown attribute that now
+    /// decodes, means that what the index reads changed (the value type,
+    /// the entity or provenance type, or how this build reads a line), so
+    /// [`Staleness::SchemaChanged`].
     fn rechecked(at: StreamPosition) -> Staleness {
         Staleness::SchemaChanged { at }
     }
-}
 
-fn invalid(reason: impl Into<InvalidValueReason>) -> IndexError {
-    IndexError::InvalidValue {
-        reason: reason.into(),
+    fn unknown_positions(&self) -> &[StreamPosition] {
+        &self.unknown
+    }
+
+    fn still_unknown(&self, line: &[u8]) -> bool {
+        decode_line::<E, V, S>(line).is_ok_and(|line| !line.key.is_known())
     }
 }
 
-/// `value` serialized with serde_json.
-fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<String, IndexError> {
-    serde_json::to_string(value).map_err(|_| invalid(InvalidValueReason::NotJson))
-}
-
-/// The canonical JSON of `value` serialized with serde_json.
-fn value_key<T: Serialize + ?Sized>(value: &T) -> Result<String, IndexError> {
-    canon::canonical(&to_json(value)?).map_err(invalid)
+fn invalid(reason: InvalidValueReason) -> IndexError {
+    IndexError::InvalidValue { reason }
 }
 
 /// One holder of a value, as listed by [`ValueIndex::holders`] and
@@ -426,10 +478,9 @@ pub struct Holder<'a, E> {
     /// The entity.
     pub entity: &'a E,
     /// Whether the value is live on the entity: the last line with this
-    /// entity, tag and value is an Assert.
+    /// entity and value is an Assert.
     pub live: bool,
-    /// The positions of the lines with this entity, tag and value,
-    /// ascending.
+    /// The positions of the lines with this entity and value, ascending.
     pub positions: &'a [StreamPosition],
 }
 
@@ -451,6 +502,43 @@ impl<'a, E> Holder<'a, E> {
     }
 }
 
+/// One value of an attribute with its holders, as listed by
+/// [`ValueIndex::values`].
+///
+/// New fields may be added in minor releases. `HeldValue` is `Copy` and
+/// stays `Copy`.
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct HeldValue<'a, E, V> {
+    /// The value, as a reader decodes it: [`Attr::Known`] for a value of
+    /// your value type, [`Attr::Unknown`] for an attribute it does not
+    /// know.
+    pub value: &'a Attr<V>,
+    holders: &'a [HolderEntry<E>],
+}
+
+impl<E, V> Clone for HeldValue<'_, E, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E, V> Copy for HeldValue<'_, E, V> {}
+
+impl<'a, E, V> HeldValue<'a, E, V> {
+    /// The entities that have the value now, in the order they first
+    /// appear, as [`ValueIndex::holders`] lists them.
+    pub fn holders(&self) -> impl Iterator<Item = Holder<'a, E>> + 'a {
+        self.history().filter(|holder| holder.live)
+    }
+
+    /// Every entity that had the value, live or not, in the order they
+    /// first appear, as [`ValueIndex::history`] lists them.
+    pub fn history(&self) -> impl ExactSizeIterator<Item = Holder<'a, E>> + 'a {
+        self.holders.iter().map(Holder::of)
+    }
+}
+
 /// The entities holding each value of the opted-in attributes of a fact
 /// stream: Datomic's AVET index, for the attributes you choose.
 ///
@@ -465,107 +553,105 @@ impl<'a, E> Holder<'a, E> {
 /// entity has this value now?" from memory. Holders that are no longer
 /// live are kept, so [`history`](Self::history) gives every entity that
 /// ever had the value. A Retract with no Assert before it is recorded too,
-/// as a holder that is not live, as the [`ReverseIndex`](crate::ReverseIndex)
-/// does.
+/// as a holder that is not live.
 ///
 /// Tags are kept in the order they first appear in the stream, each tag's
 /// values in the order they first appear, and each value's holders in the
 /// order they first appear.
 ///
-/// # Values without a value type
+/// # Agreeing with the reader
 ///
-/// The index never decodes a value with your value type, so it needs none
-/// (it has only the entity type `E`), and it indexes attributes your value
-/// type does not know ([`Attr::Unknown`](crate::Attr)) as well as known
-/// ones. A value is identified by a canonical JSON encoding of the
-/// attribute's `v`, computed from the line's raw text: whitespace removed,
-/// object keys sorted, strings decoded and re-encoded, an integer kept with
-/// its exact digits (also wider than 64 bits, so two `u128` ids never
-/// collide), and any other number written as the nearest `f64` (so `1.0`
-/// and `1` are the same value, and `-0.0` is `0`). A number outside the
-/// range of `f64`, also an integer, has no canonical form, as serde_json
-/// does not read it either. A missing `v` (a unit variant, `{"t":"Flag"}`)
-/// is the same value as `"v":null`. Keys of the attribute besides `t` and
-/// `v` are ignored, as serde's adjacently tagged enums ignore them.
+/// The index answers as a reader of the stream does: decode every line as
+/// an [`OpenFact<E, V, S>`](crate::OpenFact), keep the lines it accepts,
+/// and fold each entity's attribute into a [`LiveSet`](crate::LiveSet). A
+/// value is live on an entity in the index iff it is in that fold.
 ///
-/// For a known attribute this can differ from your value type's `Eq`, in
-/// both directions. It is finer when serde reads two different JSON texts
-/// as one value: a field your type ignores, or two integers beyond `f64`'s
-/// precision in an `f64` field, are two values to the index. It is coarser
-/// when your type keeps a distinction the encoding drops: a
-/// [`serde_json::Value`] payload tells `1` from `1.0`, the index does not.
-/// A live set from the index can then be a subset or a superset of a
-/// fold's; this is the conflation of ADR-004. Values written by one value
-/// type, which serializes each value one way, are not affected. For
-/// unknown attributes the identity is ADR-001's, `t` plus the JSON `v`, up
-/// to the same number normalisation.
+/// So each line is decoded with your value type `V` (through
+/// [`Attr<V>`], so attributes `V` does not know are indexed too, as
+/// [`UnknownAttribute`](crate::UnknownAttribute)s) and your provenance
+/// type `S`, and values are told apart by [`Attr<V>`]'s own `Eq`: `V`'s
+/// `Eq` for a known value, [`serde_json::Value`]'s for an unknown one's
+/// `v`. A line the reader rejects is [skipped](Self::skipped). Serde's
+/// renames and aliases, extra keys of an adjacently tagged attribute, the
+/// sequence form `["Isrc", "US1"]` and a `v` written before its `t` all
+/// mean what they mean to the reader. As for a `LiveSet`, `V` must be
+/// `Eq`, and also `Hash`; a value type that cannot be (one with a `f64` or
+/// a `HashSet` field) does not compile with the index rather than give
+/// answers that differ from the reader's.
 ///
-/// The identity also includes the literal tag: a variant your value type
-/// reads under several names (serde's `alias`, or a `rename` that kept the
-/// old name as an alias) is one attribute to a reader but one tag per name
-/// to the index. An Assert under `"ISRC"` and a Retract under `"Isrc"`
-/// leave the holder live under `"ISRC"` here while a fold has the value
-/// retracted, and only the tags you opt in by name are indexed at all.
+/// The tag of a value is the `t` of its serialized form, so the tags you
+/// opt in are serialized names: opting in an alias matches nothing (its
+/// [`values`](Self::values) are empty), and lines written under an alias
+/// are indexed under the name `V` serializes.
 ///
-/// An [`OpenFact`](crate::OpenFact) reader also rejects some lines the
-/// index takes: an attribute your value type does not know, read as an
-/// [`UnknownAttribute`](crate::UnknownAttribute), must be an object with no
-/// keys besides `t` and `v`, while the index takes extra keys and the
-/// sequence form for it too. And with `v` before `t`, serde buffers `v` in
-/// a form without 128-bit integers, so a `u128` payload written that way
-/// does not decode as your value type and the reader takes it as unknown,
-/// its `v` the nearest `f64`; the index keeps the exact digits.
+/// The sidecar stores each value, known or unknown, as the attribute text
+/// of the line it was first read from, and decodes it back on
+/// [`load`](Self::load) as the reader does, so it is exactly what the
+/// reader read, whatever `V`'s serialization does (a field skipped when
+/// serializing, a float that does not read back exactly). `V` is
+/// serialized only to learn a known value's tag; a known value with no
+/// tag (a bug in `V`'s `Serialize`, such as an untagged variant) is not
+/// under any opted-in tag, so the value index never fails on a line.
 ///
-/// # Classifying lines
-///
-/// Only the entity and the attribute's tag of each line are decoded first
-/// ([`peek_entity_and_tag`](crate::peek_entity_and_tag)). A line whose tag
-/// is not opted in is skipped over without decoding more. A line of an
-/// opted-in tag is decoded: entity, attribute, timestamp and operation (so
-/// a line an [`OpenFact`](crate::OpenFact) reader would reject is not
-/// indexed), but not the provenance. It is recorded in
-/// [`skipped`](Self::skipped) if that fails, or if its attribute has `t`
-/// or `v` twice, or if its `v` has no canonical form (an object with the
-/// same key twice, a number outside the range of `f64`, or nesting deeper
-/// than 128). A line whose entity does not decode as `E`, or that is not a
-/// well-formed five-element line, is skipped too. An attribute in the
-/// sequence form `["Isrc", "US…"]` that serde's adjacently tagged enums
-/// also accept is classified the same way by its tag, and indexed as
-/// `{"t":"Isrc", "v":"US…"}`. An attribute object with `t` twice is
-/// skipped whatever its tags, as they cannot be told apart and so may be
-/// opted in. Any other attribute without a string tag is irrelevant.
-///
-/// # Staleness and changes
+/// # Staleness and schema changes
 ///
 /// The stream is checked as for an [`EntityIndex`](crate::EntityIndex) (see
 /// [Staleness](crate::index#staleness)). The sidecar also records the
-/// opted-in tags, the version of the canonical encoding (`canon_version`)
-/// and, as a safety net, the canonical encoding of a fixed set of sample
-/// values (`canon`); a sidecar for other tags, or written by a build that
-/// encodes values differently, is not loaded
+/// entity, value and provenance types (by [`std::any::type_name`]),
+/// [`SchemaVersion::SCHEMA_VERSION`](crate::SchemaVersion::SCHEMA_VERSION),
+/// the opted-in tags, the version of this crate's decoding
+/// (`decode_version`) and, as a safety net against serde_json features
+/// changing how numbers and keys are read, the round trip of a fixed JSON
+/// sample (`probe`); a sidecar for others is not loaded
 /// ([`IndexError::HeaderMismatch`]), so
-/// [`open_or_build`](Self::open_or_build) rebuilds. The first
-/// [`update`](Self::update) after a [`load`](Self::load) also re-checks the
-/// skipped lines: if one now classifies, what the index reads changed (the
-/// entity type, or how this build reads a line) and the index is rebuilt
-/// with [`Staleness::SchemaChanged`].
+/// [`open_or_build`](Self::open_or_build) rebuilds.
 ///
-/// Two indexes are equal when they have the same tags, entries, skipped
-/// lines, count, end and anchor.
+/// Loading decodes every stored value's line text with `V` again, exactly
+/// as the reader does, so a field added with a default needs nothing: the
+/// loaded values are what their first lines decode to now. A stored value
+/// that now decodes differently (a variant removed, a payload type
+/// changed, an alias removed, a known value now under another tag, as
+/// when a variant is renamed and keeps its old name as an alias, or an
+/// unknown value that `V` now knows) makes [`load`](Self::load) fail with
+/// [`Staleness::SchemaChanged`], so
+/// [`open_or_build`](Self::open_or_build) rebuilds, with no version bump
+/// (if the opted-in tags change too, the load fails with
+/// [`IndexError::HeaderMismatch`] first). The first
+/// [`update`](Self::update) after a load also re-checks the skipped lines
+/// and every line read as an attribute `V` did not know (opted in or not):
+/// if a skipped line is now accepted, or an unknown attribute now decodes
+/// as `V`, the index is rebuilt with [`Staleness::SchemaChanged`]. So
+/// adding a variant needs no version bump. A change that keeps every line
+/// decoding but changes what it means does: bump
+/// [`SCHEMA_VERSION`](crate::SchemaVersion::SCHEMA_VERSION). So does any
+/// change in place (same type name) that makes a line read differently
+/// while no stored value does, since only each value's first line is
+/// stored: an entity or provenance type whose `Deserialize` rejects lines
+/// it accepted, an alias removed that a later line of a value used, or a
+/// field added that a later line of a value carries, which the old type
+/// ignored. Or delete the sidecar.
+///
+/// Two indexes are equal when they have the same tags, entries, unknown
+/// lines, skipped lines, count, end and anchor.
 ///
 /// # Example
 ///
 /// ```
 /// use serde::{Deserialize, Serialize};
-/// use stainless_facts::{Fact, FactStreamWriter, IndexError, Operation, ValueIndex};
+/// use stainless_facts::{
+///     Attr, Fact, FactStreamWriter, IndexError, Operation, SchemaVersion, ValueIndex,
+/// };
 ///
-/// #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 /// #[serde(tag = "t", content = "v")]
 /// enum Track {
 ///     Title(String),
+///     #[serde(alias = "ISRC")]
 ///     Isrc(String),
 ///     ContentHash(u128),
 /// }
+///
+/// impl SchemaVersion for Track {}
 ///
 /// let dir = tempfile::tempdir()?;
 /// let path = dir.path().join("facts.stream");
@@ -580,17 +666,24 @@ impl<'a, E> Holder<'a, E> {
 /// ])?;
 ///
 /// // Load the sidecar and bring it up to date, or build it, for two tags.
-/// let (index, _) = ValueIndex::<u64>::open_or_build(&path, ["Isrc", "ContentHash"])?;
+/// let (index, _) =
+///     ValueIndex::<u64, Track, String>::open_or_build(&path, ["Isrc", "ContentHash"])?;
 ///
 /// // Which track has this ISRC now, and which ever did.
 /// let now: Vec<u64> = index.holders("Isrc", "GBAYE0601498")?.map(|h| *h.entity).collect();
 /// assert_eq!(now, [3]);
 /// assert_eq!(index.history("Isrc", "GBAYE0601498")?.count(), 2);
+/// // An alias is the same attribute, as it is to a reader.
+/// assert_eq!(index.holders("ISRC", "GBAYE0601498")?.count(), 1);
 ///
-/// // A whole attribute works too, and wide integers stay exact.
+/// // A whole value works too, and wide integers stay exact.
 /// let hash = Track::ContentHash(u128::MAX);
 /// assert_eq!(index.holders_of(&hash)?.map(|h| *h.entity).collect::<Vec<_>>(), [3]);
 /// assert_eq!(index.holders("ContentHash", &(u128::MAX - 1))?.count(), 0);
+///
+/// // The values themselves, as the reader decodes them.
+/// let values: Vec<&Attr<Track>> = index.values("ContentHash")?.map(|v| v.value).collect();
+/// assert_eq!(values, [&Attr::Known(hash)]);
 ///
 /// // A tag that is not indexed is an error, not an empty answer.
 /// assert!(matches!(
@@ -599,23 +692,29 @@ impl<'a, E> Holder<'a, E> {
 /// ));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Clone)]
-pub struct ValueIndex<E>(pub(super) Sidecar<Avet<E>>);
+pub struct ValueIndex<E, V, S>(pub(super) Sidecar<Avet<E, V, S>>);
 
-impl<E: PartialEq> PartialEq for ValueIndex<E> {
+impl<E: Clone, V: Clone, S> Clone for ValueIndex<E, V, S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<E: PartialEq, V: PartialEq, S> PartialEq for ValueIndex<E, V, S> {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
 
-impl<E: Eq> Eq for ValueIndex<E> {}
+impl<E: Eq, V: Eq, S> Eq for ValueIndex<E, V, S> {}
 
-impl<E: fmt::Debug> fmt::Debug for ValueIndex<E> {
+impl<E: fmt::Debug, V: fmt::Debug, S> fmt::Debug for ValueIndex<E, V, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let index = &self.0;
         f.debug_struct("ValueIndex")
             .field("tags", &index.entries.tags)
             .field("entries", &index.entries.entries)
+            .field("unknown", &index.entries.unknown)
             .field("end", &index.end)
             .field("anchor", &index.anchor)
             .field("indexed", &index.indexed)
@@ -625,13 +724,20 @@ impl<E: fmt::Debug> fmt::Debug for ValueIndex<E> {
     }
 }
 
-impl<E> ValueIndex<E>
+impl<E, V, S> ValueIndex<E, V, S>
 where
     E: Serialize + DeserializeOwned + Eq + Hash + Clone,
+    V: Serialize + DeserializeOwned + Eq + Hash + Clone + SchemaVersion,
+    S: DeserializeOwned,
 {
-    /// Index the values of the attributes with the given `tags` in the
-    /// whole stream at `stream`. A missing stream is indexed as empty. The
-    /// order of `tags` and duplicates in it do not matter.
+    /// Index the values of the attributes with the given (serialized)
+    /// `tags` in the whole stream at `stream`. A missing stream is indexed
+    /// as empty. The order of `tags` and duplicates in it do not matter. A
+    /// tag that is only an alias of a serialized tag matches nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::Io`] if the stream cannot be read.
     pub fn build(
         stream: impl AsRef<Path>,
         tags: impl IntoIterator<Item = impl Into<String>>,
@@ -643,16 +749,15 @@ where
     /// `facts.stream` has the sidecar `facts.stream.avet` in the same
     /// directory.
     pub fn sidecar_path(stream: impl AsRef<Path>) -> PathBuf {
-        Sidecar::<Avet<E>>::sidecar_path(stream.as_ref())
+        Sidecar::<Avet<E, V, S>>::sidecar_path(stream.as_ref())
     }
 
     /// Load an index saved with [`save`](Self::save) for the given `tags`
     /// (in any order).
     ///
     /// The stream is not checked here; the next [`update`](Self::update)
-    /// checks it. The first `update` after a load also re-checks the
-    /// skipped lines, in case `E` or how this build reads a line changed so
-    /// that they now classify (see [`Staleness::SchemaChanged`]).
+    /// checks it, and also re-checks the skipped lines and the lines read
+    /// as unknown attributes (see [`Staleness::SchemaChanged`]).
     ///
     /// # Errors
     ///
@@ -663,17 +768,23 @@ where
     /// [`IndexError::UnsupportedVersion`],
     /// [`IndexError::EntityTypeMismatch`] if it was saved for another
     /// entity type, [`IndexError::HeaderMismatch`] if it was saved for
-    /// other tags (`tags`) or by a build that encodes values differently
-    /// (`canon_version` or `canon`), [`IndexError::DuplicateEntity`] if it
-    /// lists an entity
-    /// twice under one value, and [`IndexError::Inconsistent`] if the
-    /// fields contradict each other: each tag must be one of `tags` and be
-    /// listed once and with a value, each value must be canonical, listed
-    /// once under its tag and have a holder, each holder's positions must
-    /// be non-empty, strictly ascending and before `end`, no position may
-    /// be under two holders, `indexed` must equal the number of positions,
-    /// the skipped positions must be strictly ascending, before `end` and
-    /// not indexed, and the anchor must cover `min(end, 4096)` bytes.
+    /// another value or provenance type (`value_type`, `source_type`),
+    /// schema version (`schema_version`), other tags (`tags`) or by a build
+    /// that decodes differently (`decode_version` or `probe`),
+    /// [`IndexError::Stale`] with [`Staleness::SchemaChanged`] if a stored
+    /// value no longer decodes as `V` under its tag, or two now decode to
+    /// one, [`IndexError::DuplicateEntity`] if it lists an entity twice
+    /// under one value, and [`IndexError::Inconsistent`] if the fields
+    /// contradict each other: each tag must be one of `tags` and be listed
+    /// once and with a value, each unknown value must be an attribute with
+    /// that tag, each value listed once under it and have a holder, each
+    /// holder's positions must be non-empty, strictly ascending and before
+    /// `end`, no position may be under two holders, the unknown positions
+    /// must be strictly ascending, before `end` and be exactly the
+    /// positions of the unknown values among those listed, `indexed` must
+    /// equal the number of positions, the skipped positions must be
+    /// strictly ascending, before `end` and not indexed, and the anchor
+    /// must cover `min(end, 4096)` bytes.
     pub fn load(
         sidecar: impl AsRef<Path>,
         tags: impl IntoIterator<Item = impl Into<String>>,
@@ -697,8 +808,9 @@ where
     /// [`EntityIndex::open_or_build`](crate::EntityIndex::open_or_build)
     /// does: load and [update](Self::update), or [build](Self::build) if
     /// the sidecar is missing or cannot be loaded (also when it was saved
-    /// for other tags or by a build that encodes values differently), then
-    /// save if the index changed and the stream exists.
+    /// for other types, another schema version, other tags or by a build
+    /// that decodes differently, or when a stored value no longer decodes),
+    /// then save if the index changed and the stream exists.
     ///
     /// # Errors
     ///
@@ -721,9 +833,13 @@ where
     /// [`EntityIndex::update`](crate::EntityIndex::update) does: add the
     /// complete lines appended since [`end`](Self::end), or rebuild from the
     /// start if the index is stale. The first update after a
-    /// [`load`](Self::load) also re-checks the skipped lines
+    /// [`load`](Self::load) also re-checks the skipped and unknown lines
     /// ([`Staleness::SchemaChanged`]). On error, the index is left as it
     /// was.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::Io`] if the stream cannot be read.
     pub fn update(&mut self, stream: impl AsRef<Path>) -> Result<Update, IndexError> {
         self.0.update(stream.as_ref())
     }
@@ -733,57 +849,62 @@ where
         self.0.entries.tags.iter().map(String::as_str)
     }
 
-    /// The distinct values of the attribute `tag`, as canonical JSON (see
-    /// [Values without a value type](Self#values-without-a-value-type)),
-    /// in the order they first appear. A value stays listed when none of
-    /// its holders is live any more.
+    /// The distinct values of the attribute `tag`, with their holders, in
+    /// the order they first appear. A value stays listed when none of its
+    /// holders is live any more. Empty for an opted-in tag that is not a
+    /// serialized tag of `V` (an alias).
     ///
     /// # Errors
     ///
     /// [`IndexError::NotIndexed`] if `tag` is not opted in.
-    pub fn values(&self, tag: &str) -> Result<impl ExactSizeIterator<Item = &str>, IndexError> {
+    pub fn values(
+        &self,
+        tag: &str,
+    ) -> Result<impl ExactSizeIterator<Item = HeldValue<'_, E, V>>, IndexError> {
         self.check_opted_in(tag)?;
-        Ok(self
-            .0
-            .entries
-            .values(tag)
-            .iter()
-            .map(|value| value.key.get()))
+        Ok(self.0.entries.values(tag).iter().map(|value| HeldValue {
+            value: &value.key.attr,
+            holders: &value.holders,
+        }))
     }
 
-    /// The entities on which the attribute `tag` has the value `value` now:
-    /// the holders whose last line with that value is an Assert, in the
-    /// order they first appear.
+    /// The entities on which the attribute `tag` has the value `payload`
+    /// now: the holders whose last line with that value is an Assert, in
+    /// the order they first appear.
     ///
-    /// `value` is the attribute's payload, its `v`, as your value type
-    /// serializes it: a `&str` for a `String` payload, a `&u128` for a
-    /// `u128` payload, and so on. It is serialized with serde_json and
-    /// compared by its canonical encoding (see
-    /// [Values without a value type](Self#values-without-a-value-type)).
-    /// To look up by a whole attribute, use
+    /// `payload` is the attribute's `v`, as your value type serializes it:
+    /// a `&str` for a `String` payload, a `&u128` for a `u128` payload, and
+    /// so on. The attribute `{"t": tag, "v": payload}` is decoded as a line
+    /// is ([`Attr<V>`]), so `tag` may be an alias, and a value `V` does not
+    /// know is looked up as the unknown attribute it is. To look up by a
+    /// whole value, use [`holders_of`](Self::holders_of).
+    ///
+    /// This assumes an adjacently tagged value type (`{"t": .., "v": ..}`,
+    /// `#[serde(tag = "t", content = "v")]`); for a value type tagged
+    /// otherwise (for example internally, `#[serde(tag = "t")]`), use
     /// [`holders_of`](Self::holders_of).
     ///
     /// serde_json writes a non-finite float (NaN or an infinity) as `null`,
-    /// so `holders("Score", &f64::NAN)` looks up the value `null`.
+    /// so `holders("Score", &f64::NAN)` looks up the payload `null`.
     ///
     /// # Errors
     ///
-    /// [`IndexError::NotIndexed`] if `tag` is not opted in, and
-    /// [`IndexError::InvalidValue`] if `value` does not serialize to JSON
-    /// with a canonical form ([`InvalidValueReason`](crate::InvalidValueReason)
-    /// says why).
+    /// [`IndexError::InvalidValue`] if `payload` does not serialize to JSON
+    /// or the attribute does not decode
+    /// ([`InvalidValueReason`](crate::InvalidValueReason) says why), and
+    /// [`IndexError::NotIndexed`] if the attribute's serialized tag is not
+    /// opted in.
     pub fn holders<T: Serialize + ?Sized>(
         &self,
         tag: &str,
-        value: &T,
+        payload: &T,
     ) -> Result<impl Iterator<Item = Holder<'_, E>> + '_, IndexError> {
-        Ok(self.history(tag, value)?.filter(|holder| holder.live))
+        Ok(self.history(tag, payload)?.filter(|holder| holder.live))
     }
 
-    /// Every entity on which the attribute `tag` had the value `value`,
-    /// live or not, in the order they first appear. `value` is as for
-    /// [`holders`](Self::holders), also for a non-finite float, which looks
-    /// up `null`.
+    /// Every entity on which the attribute `tag` had the value `payload`,
+    /// live or not, in the order they first appear. `payload` is as for
+    /// [`holders`](Self::holders).
     ///
     /// # Errors
     ///
@@ -791,43 +912,72 @@ where
     pub fn history<T: Serialize + ?Sized>(
         &self,
         tag: &str,
-        value: &T,
-    ) -> Result<impl Iterator<Item = Holder<'_, E>> + '_, IndexError> {
-        self.check_opted_in(tag)?;
-        let key = value_key(value)?;
-        Ok(self.0.entries.holders(tag, &key).iter().map(Holder::of))
+        payload: &T,
+    ) -> Result<impl ExactSizeIterator<Item = Holder<'_, E>> + '_, IndexError> {
+        let attr = payload_attr::<V, T>(tag, payload).map_err(invalid)?;
+        self.lookup(Key::of(attr))
     }
 
-    /// [`holders`](Self::holders) of a whole attribute: `attr` serializes as
-    /// `{"t": tag, "v": value}`, as a value type with
-    /// `#[serde(tag = "t", content = "v")]` does, so
-    /// `holders_of(&Track::Isrc(isrc))` is `holders("Isrc", &isrc)`. Other
-    /// keys are ignored, and the pair `[tag, value]` works too.
+    /// [`holders`](Self::holders) of a whole value of your value type, so
+    /// `holders_of(&Track::Isrc(isrc))` is `holders("Isrc", &isrc)`.
     ///
     /// # Errors
     ///
-    /// [`IndexError::NotIndexed`] if the attribute's tag is not opted in,
-    /// and [`IndexError::InvalidValue`] if `attr` does not serialize to
-    /// such an object, has `t` or `v` twice, or its `v` has no canonical
-    /// form.
-    pub fn holders_of<A: Serialize + ?Sized>(
+    /// [`IndexError::InvalidValue`] if `value` does not serialize to an
+    /// object with a string `t`, and [`IndexError::NotIndexed`] if its tag
+    /// is not opted in.
+    pub fn holders_of(
         &self,
-        attr: &A,
+        value: &V,
     ) -> Result<impl Iterator<Item = Holder<'_, E>> + '_, IndexError> {
-        Ok(self.history_of(attr)?.filter(|holder| holder.live))
+        Ok(self.history_of(value)?.filter(|holder| holder.live))
     }
 
-    /// [`history`](Self::history) of a whole attribute, as for
+    /// [`history`](Self::history) of a whole value, as for
     /// [`holders_of`](Self::holders_of).
     ///
     /// # Errors
     ///
     /// As for [`holders_of`](Self::holders_of).
-    pub fn history_of<A: Serialize + ?Sized>(
+    pub fn history_of(
         &self,
-        attr: &A,
+        value: &V,
+    ) -> Result<impl ExactSizeIterator<Item = Holder<'_, E>> + '_, IndexError> {
+        self.lookup(Key::of(Attr::Known(value.clone())))
+    }
+
+    /// [`holders`](Self::holders) of a value as a reader decodes it, known
+    /// or not: the values in an [`OpenFact`](crate::OpenFact) reader's
+    /// [`LiveSet`](crate::LiveSet) look up exactly.
+    ///
+    /// # Errors
+    ///
+    /// As for [`holders_of`](Self::holders_of).
+    pub fn holders_of_attr(
+        &self,
+        attr: &Attr<V>,
     ) -> Result<impl Iterator<Item = Holder<'_, E>> + '_, IndexError> {
-        let (tag, key) = canon::attribute(&to_json(attr)?).map_err(invalid)?;
+        Ok(self.history_of_attr(attr)?.filter(|holder| holder.live))
+    }
+
+    /// [`history`](Self::history) of a value as a reader decodes it, as for
+    /// [`holders_of_attr`](Self::holders_of_attr).
+    ///
+    /// # Errors
+    ///
+    /// As for [`holders_of`](Self::holders_of).
+    pub fn history_of_attr(
+        &self,
+        attr: &Attr<V>,
+    ) -> Result<impl ExactSizeIterator<Item = Holder<'_, E>> + '_, IndexError> {
+        self.lookup(Key::of(attr.clone()))
+    }
+
+    fn lookup(
+        &self,
+        key: Key<V>,
+    ) -> Result<impl ExactSizeIterator<Item = Holder<'_, E>> + '_, IndexError> {
+        let tag = attr_tag(&key.attr).map_err(invalid)?;
         self.check_opted_in(&tag)?;
         Ok(self.0.entries.holders(&tag, &key).iter().map(Holder::of))
     }
@@ -848,17 +998,18 @@ where
         self.0.end
     }
 
-    /// The number of lines of opted-in attributes indexed.
+    /// The number of lines indexed: the lines of opted-in attributes, plus
+    /// the lines of other attributes your value type does not know, which
+    /// are recorded so that a value type that learns them rebuilds the
+    /// index.
     pub fn indexed(&self) -> u64 {
         self.0.indexed
     }
 
-    /// The positions of lines that are neither blank, nor indexed, nor of
-    /// an attribute that is not opted in: a line of an opted-in attribute
-    /// whose entity, attribute, timestamp or operation does not decode,
-    /// whose attribute has `t` or `v` twice, or whose value has no
-    /// canonical form, a line whose entity does not decode as `E`, or one
-    /// that is not a well-formed five-element line. Ascending.
+    /// The positions of the lines an [`OpenFact<E, V, S>`](crate::OpenFact)
+    /// reader rejects, whatever their tag (a line that is not JSON, not a
+    /// five-element line, or whose entity, attribute, timestamp, provenance
+    /// or operation does not decode). Ascending.
     pub fn skipped(&self) -> &[StreamPosition] {
         &self.0.skipped
     }
