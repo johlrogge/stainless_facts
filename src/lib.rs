@@ -39,7 +39,7 @@ pub mod folding;
 pub use folding::{
     retract_folded, AttrKey, AttrRule, Claim, EntityStatus, FoldKey, FoldPolicy, FoldedAttr,
     FoldedEntity, FoldedLive, Folding, FoldingAggregates, FoldingAggregatesCheckpoint,
-    FoldingCheckpoint, Lineage, Origin, Projection,
+    FoldingCheckpoint, Lineage, LiveView, Origin, Projection,
 };
 
 // Prune planning (ADR-004) - core, no feature needed

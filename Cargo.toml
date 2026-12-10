@@ -73,3 +73,15 @@ required-features = ["io"]
 [[example]]
 name = "async_basic_usage"
 required-features = ["tokio"]
+
+[[example]]
+name = "bench_bootstrap"
+required-features = ["index"]
+
+[[example]]
+name = "differential_check"
+required-features = ["index"]
+
+[[example]]
+name = "scoped_liveness"
+required-features = ["index"]

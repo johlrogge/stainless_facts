@@ -903,6 +903,53 @@ check_laws::<Aggregates<String, Track>, String, MusicValue, String>(stream, Chec
 
 A violation names the law, the line boundary and the two states that differ.
 
+### What is live: `LiveView`
+
+`LiveView<E, V, S, K = ()>` is the ready-made "what is live" projection: per entity and attribute, the live values under the [retraction rule](#retraction-semantics), the current one(s) under a per-attribute `Projection` (`Latest`, `Earliest`, `Union`), and the provenance of each value (`first` and `last` assert, `source` of the last). It answers exactly as an `OpenFact` reader folding each (entity, attribute) into a `LiveSet` with `LatestWins`, `EarliestWins` or `Union` on top would. It is a `Folding` (see [Entity folding](#entity-folding)) whose policy absorbs nothing, so it reads like a folded view, checkpoints with `(CheckpointId, FoldPolicy)`, and becomes the folded view if you turn on `absorbs`. The value type implements `RefSchema` as for any `Folding`; with no refs, that is a few lines:
+
+```rust
+use stainless_facts::index::{CheckpointId, Checkpointed};
+use stainless_facts::{AttrKey, AttrRule, FoldPolicy, Lineage, LiveView, Projection, RefKind, RefSchema};
+
+// A value type with no refs: nothing can fold.
+impl RefSchema<String> for MusicValue {
+    type Attr = ();
+    const REF_TAGS: &'static [&'static str] = &[];
+    fn ref_target(&self) -> Option<((), &String)> {
+        None
+    }
+    fn kind((): ()) -> RefKind {
+        RefKind::Ref
+    }
+}
+
+type Live = Checkpointed<LiveView<String, MusicValue, String, Kind>, String, MusicValue, String>;
+
+let rule = |key: &AttrKey<Kind>| match key {
+    AttrKey::Known(Kind::Tag) => AttrRule::new(Projection::Union, Lineage::Merge),
+    _ => AttrRule::default(), // Latest
+};
+let config = (CheckpointId::new("live", 1)?, FoldPolicy::new().rule(rule));
+let (mut live, _opened) = Live::open_or_build("music.facts", config)?;
+
+let tracks: Vec<String> = live.get().entities().cloned().collect(); // something live, first-seen order
+let with_bpm = live.get().entities_with(&AttrKey::Known(Kind::Bpm)).count();
+if let Some(track) = live.get().view(&"track-1".to_owned()) {
+    for _bpm in track.attr(&AttrKey::Known(Kind::Bpm)).current() {
+        // _bpm.value: &Attr<MusicValue>, bpm.source, bpm.first.at, bpm.last.at
+    }
+}
+let changed = live.get_mut().take_touched(); // since the checkpoint was loaded
+```
+
+Without the `index` feature, `LiveView::view_only(rule)` builds one in memory; feed it with `observe` or `observe_open`. `entities()` lists the entities with at least one live value, in first-seen order (an entity whose every assert was retracted, or that only saw retracts, is `Retired` and not listed), and `entities_with(&key)` those with a live value under `key`, a known attribute's `FoldKey` or an unknown one's tag. Both walk the projection's memory, never the stream.
+
+A Retract cancels the equal value whoever asserted it. For claims that must be retractable per source, model them as separate attributes or put the source in the value; a legacy log written with source-scoped retracts can be read with a projection of your own ([`examples/scoped_liveness.rs`](examples/scoped_liveness.rs)). The checkpoint keeps every distinct value each entity ever had, so it grows with history: keep high-cardinality events (plays) in an aggregator instead.
+
+**A checkpoint never saves a touched set**, for `Aggregates`, `Folding`, `LiveView` and `FoldingAggregates` alike: through `Checkpointed`, after a cold build `take_touched` gives every entity; after a load, what the lines read since changed. (A `Folding` you serialize yourself keeps its touched set, as before.)
+
+The [adoption guide](docs/guides/adoption.md) walks an existing app through positions, the entity index, `Aggregates`, `LiveView`, source-aware retracts, a differential check against the old code, and a benchmark to run on the target hardware.
+
 ### When it rebuilds
 
 As for the indexes, the checkpoint is rebuilt when the stream was truncated or replaced, when the file is torn, and when it was saved for another name, version, projection, entity, value, provenance or checkpoint type, `SCHEMA_VERSION` or decoding. The checkpoint also records the lines the reader rejected, the lines it read as attributes your value type did not know, and the lines your value type read under another tag than their own (a `#[serde(other)]` catch-all, or an alias); if one of them reads differently after an upgrade, the next update rebuilds with `Staleness::SchemaChanged`. So adding a variant to your value type needs nothing: facts a newer writer added are seen by the new reader. A change that no recorded line reveals (a payload that still decodes but means something else) needs a version or `SCHEMA_VERSION` bump.
@@ -1194,7 +1241,7 @@ let folding = Folding::resume(checkpoint, policy);
 // FoldingAggregates::resume(checkpoint, policy), and keep passing the same `init`
 ```
 
-Folding a prefix, checkpointing and folding the rest gives exactly the state of folding the whole log. Only deserialize what a `Folding` serialized.
+Folding a prefix, checkpointing and folding the rest gives exactly the state of folding the whole log. Only deserialize what a `Folding` serialized. With the `index` feature, `Checkpointed` keeps a folding next to the stream, without its touched set (see [Checkpointed projections](#checkpointed-projections-index-feature)); a folding that absorbs nothing is a [`LiveView`](#what-is-live-liveview).
 
 ### Pruning folded entities
 
@@ -1275,6 +1322,15 @@ cargo run --example basic_usage --features io
 
 # Incremental synchronization pattern
 cargo run --example incremental_sync --features io
+
+# Bootstrap benchmark: full scan vs EntityIndex vs checkpoints (any stream, copied first)
+cargo run --release --example bench_bootstrap --features index -- [--opaque] [--dir PATH] [STREAM]
+
+# Old fold vs checkpoints and LiveView, side by side on a stream (copied first)
+cargo run --release --example differential_check --features index -- [STREAM]
+
+# Source-scoped liveness for a legacy log, as a custom Checkpointable
+cargo run --example scoped_liveness --features index
 ```
 
 ## License

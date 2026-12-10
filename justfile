@@ -137,6 +137,23 @@ quick:
 quick-test:
     cargo test
 
+# === Examples ===
+
+# bootstrap benchmark (args: [--facts N] [--entities N] [--append N] [--reads N] [--opaque] [--dir PATH] [STREAM])
+[group('examples')]
+bench-bootstrap *args:
+    cargo run --release --example bench_bootstrap --features index -- {{args}}
+
+# old fold vs checkpoints, side by side (args: [STREAM])
+[group('examples')]
+differential-check *args:
+    cargo run --release --example differential_check --features index -- {{args}}
+
+# run the source-scoped liveness example
+[group('examples')]
+example-scoped-liveness:
+    cargo run --example scoped_liveness --features index
+
 # === Formatting ===
 
 # format code
