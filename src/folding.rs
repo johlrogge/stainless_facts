@@ -143,13 +143,14 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
+use std::sync::Arc;
 
 mod aggregates;
 pub use aggregates::{FoldingAggregates, FoldingAggregatesCheckpoint};
 #[cfg(test)]
 mod prune_tests;
 
-type AttrPredicate<A> = Box<dyn Fn(A) -> bool + Send + Sync>;
+type AttrPredicate<A> = Arc<dyn Fn(A) -> bool + Send + Sync>;
 type RuleFn<K> = dyn Fn(&AttrKey<K>) -> AttrRule + Send + Sync;
 
 /// How a [`Folding`] reads absorb edges and folds attributes; see the
@@ -161,9 +162,20 @@ type RuleFn<K> = dyn Fn(&AttrKey<K>) -> AttrRule + Send + Sync;
 /// nothing folds, and reads every attribute with [`AttrRule::default`].
 /// Built with chained calls, so options can be added without breaking
 /// callers.
+///
+/// It is `Clone` whatever `A` and `K`: a clone shares the closures.
 pub struct FoldPolicy<A, K = ()> {
     absorbs: Option<AttrPredicate<A>>,
-    rule: Option<Box<RuleFn<K>>>,
+    rule: Option<Arc<RuleFn<K>>>,
+}
+
+impl<A, K> Clone for FoldPolicy<A, K> {
+    fn clone(&self) -> Self {
+        Self {
+            absorbs: self.absorbs.clone(),
+            rule: self.rule.clone(),
+        }
+    }
 }
 
 impl<A, K> Default for FoldPolicy<A, K> {
@@ -198,7 +210,7 @@ impl<A, K> FoldPolicy<A, K> {
     /// an attribute folds `X` into `T`. The attribute should be a plain ref
     /// ([`RefKind::Ref`](crate::RefKind::Ref)), not a component.
     pub fn absorbs(mut self, absorbs: impl Fn(A) -> bool + Send + Sync + 'static) -> Self {
-        self.absorbs = Some(Box::new(absorbs));
+        self.absorbs = Some(Arc::new(absorbs));
         self
     }
 
@@ -248,7 +260,7 @@ impl<A, K> FoldPolicy<A, K> {
     ) -> FoldPolicy<A, K2> {
         FoldPolicy {
             absorbs: self.absorbs,
-            rule: Some(Box::new(rule)),
+            rule: Some(Arc::new(rule)),
         }
     }
 

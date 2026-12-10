@@ -74,6 +74,7 @@ where
 {
     const FORMAT: &'static str = "stainless-facts/entity-index";
     const VERSION: u64 = 1;
+
     const SUFFIX: &'static str = ".entities";
 
     type Header = EavtHeader;
