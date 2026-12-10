@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
 ### Added
 - Checkpointed projections (`index` feature, #18, ADR-007, README "Checkpointed projections"): a fold of a stream saved next to it, in `<stream>.proj.<name>`, and resumed by reading only the lines appended since
   - `Checkpointable<E, V, S>`: the trait for a fold that can be checkpointed (`Checkpoint`, `Config`, `NAME`, `VERSION`, `origin`, `resume`, `observe`, which takes each `OpenFact` by value, `name` and `version`, which take the name and version from the configuration and default to `NAME` and `VERSION`, and `serialize_checkpoint`, which writes the saved state and defaults to the projection's `Serialize`; what it leaves out is neither saved nor compared by `check_laws`)
