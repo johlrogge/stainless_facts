@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
 ### Added
 - `ReverseIndex<E, V>` and `Referrer` (`index` feature): the reverse index (Datomic's VAET, for refs only) answering "who refers to X" without scanning the stream, in the `<stream>.vaet` sidecar (#22, ADR-006, README "Reverse index"). `build`, `load`, `save`, `update`, `open_or_build`, `sidecar_path`, `targets`, `refs_to` (live referrers), `ref_history` (every referrer seen), `owner`, `read_referrers` (every line of every referrer, live or not, in log order), `end`, `indexed` and `skipped`. Plain and component refs are both indexed
 - `peek_entity_and_tag`: decodes only a line's entity and the attribute's `t` tag, for routing by attribute
