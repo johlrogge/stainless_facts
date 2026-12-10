@@ -24,6 +24,7 @@ Facts are aggregated into useful data structures using the `FactAggregator` trai
 - **Zero-Copy Capable**: Builder pattern for efficient aggregation with `Buildable` trait
 - **I/O Support** (optional, `io` feature): Thread-safe fact storage with `FactStore`
 - **Entity Index** (optional, `index` feature): Read one entity's facts without scanning the stream
+- **Reverse Index** (optional, `index` feature): Find who refers to an entity, live or historically; see [Reverse index](#reverse-index-index-feature)
 - **Pruning**: Compact a stream to what is still live, by a rule you choose (planner in core, file rewrite with `io`); see [Pruning](#pruning)
 - **Entity Folding**: Read several entities as one (a re-hashed file, a duplicate identity) through a plain ref fact, as a view; nothing is rewritten and retracting the edge un-folds; see [Entity folding](#entity-folding)
 - **Incremental Sync**: Efficiently iterate from any timestamp for distributed systems
@@ -39,33 +40,33 @@ By default (`default = []`), stainless-facts provides only the core fact types a
 Enable additional features as needed:
 
 - **`io`**: Enables `FactStore`, `FactStreamReader`/`FactStreamWriter` (and their error types) and synchronous file I/O (adds `fs2`, `parking_lot` and `thiserror` dependencies)
-- **`index`**: Enables `EntityIndex` and `read_subtree`, a rebuildable per-entity position index (implies `io`, not `tokio`)
+- **`index`**: Enables `EntityIndex`, `read_subtree`, `ReverseIndex`, `ValueIndex` and `AttributeIndex`, rebuildable position indexes by entity, by ref target, by attribute value and by attribute (implies `io`, not `tokio`)
 - **`tokio`**: Enables async I/O with tokio (implies `io`)
 
 ```toml
 # Cargo.toml
 
 # Core only (no file I/O)
-stainless-facts = "0.5"
+stainless-facts = "0.6"
 
 # With synchronous I/O
-stainless-facts = { version = "0.5", features = ["io"] }
+stainless-facts = { version = "0.6", features = ["io"] }
 
 # With the entity index
-stainless-facts = { version = "0.5", features = ["index"] }
+stainless-facts = { version = "0.6", features = ["index"] }
 
 # With async I/O
-stainless-facts = { version = "0.5", features = ["tokio"] }
+stainless-facts = { version = "0.6", features = ["tokio"] }
 ```
 
 ## Installation
 
 ```toml
 [dependencies]
-stainless-facts = "0.5"
+stainless-facts = "0.6"
 
 # To use FactStore or the stream reader/writer:
-# stainless-facts = { version = "0.5", features = ["io"] }
+# stainless-facts = { version = "0.6", features = ["io"] }
 ```
 
 ## Serialization Contract
@@ -215,7 +216,7 @@ fn main() {
 
 ## Using FactStore
 
-`FactStore` requires the `io` feature (`stainless-facts = { version = "0.5", features = ["io"] }`), as do the examples in this section and the sync and thread-safety sections below; only the line codec works without it. It provides persistent, thread-safe fact storage with incremental synchronization:
+`FactStore` requires the `io` feature (`stainless-facts = { version = "0.6", features = ["io"] }`), as do the examples in this section and the sync and thread-safety sections below; only the line codec works without it. It provides persistent, thread-safe fact storage with incremental synchronization:
 
 ```rust
 use stainless_facts::{Fact, FactStore, Operation};
@@ -298,7 +299,7 @@ let fact: Fact<String, MyValue, String> = Fact::from_line(&line)?;
 let entity: String = stainless_facts::peek_entity(&line)?; // decodes only the entity
 ```
 
-`peek_entity` works without knowing the line's value type, for example to route lines by entity.
+`peek_entity` works without knowing the line's value type, for example to route lines by entity. `peek_entity_and_tag` also returns the attribute's `t` tag, to route by attribute.
 
 ### Thread Safety
 
@@ -613,9 +614,21 @@ for parent in touched_parents(&touched, &mut refs) {
 }
 ```
 
-The full runnable version is the `stainless_facts::refs` module doc. Reading a parent's children cold, without scanning the stream, is `read_subtree` in the entity index (below); general reverse references ("what points at X") come with #22. See [ADR-002](docs/adr/002-sub-entities-component-refs.md) for the decision and the rejected child-side alternative.
+The full runnable version is the `stainless_facts::refs` module doc. Reading a parent's children cold, without scanning the stream, is `read_subtree` in the entity index (below); general reverse references ("what points at X") are the `ReverseIndex` ([Reverse index](#reverse-index-index-feature)), and lookups by value ("which entity has this id") the `ValueIndex` ([Value index](#value-index-index-feature)). See [ADR-002](docs/adr/002-sub-entities-component-refs.md) for the decision and the rejected child-side alternative.
 
 ## Entity index (`index` feature)
+
+The log is the primary index: everything, in time order. The `index` feature adds derived indexes (after Datomic's), each a sidecar file next to the stream, always rebuildable, and safe to delete:
+
+| Index | Answers | Type | Sidecar |
+|-------|---------|------|---------|
+| Log (the stream) | everything, in time order | `FactStreamReader` | - |
+| EAVT | the lines of one entity | `EntityIndex` | `<stream>.entities` |
+| VAET | who refers to X ([Reverse index](#reverse-index-index-feature)) | `ReverseIndex` | `<stream>.vaet` |
+| AVET | which entity has this value, for opted-in attributes ([Value index](#value-index-index-feature)) | `ValueIndex` | `<stream>.avet` |
+| AEVT | which entities have this attribute, for every attribute ([Attribute index](#attribute-index-index-feature)) | `AttributeIndex` | `<stream>.aevt` |
+
+See [ADR-006](docs/adr/006-index-family.md) for the family.
 
 A stream is read front to back, so showing one entity (one track out of a 7 MB stream) would mean scanning all of it. `EntityIndex` maps each entity to the positions of its lines, so `read` seeks straight to them. It is derived from the stream, always rebuildable, and deleting it is safe. It is V-blind: lines are classified by their entity alone, so lines with attributes this reader does not know are still indexed.
 
@@ -660,6 +673,136 @@ Before each use the index checks that the stream still extends what it indexed: 
 `update` works in memory and only scans what was appended, so a long-running process (a node) can keep the `EntityIndex` in memory and call `update(store.path())` per request. A short-lived CLI benefits from the sidecar: `open_or_build` loads it, scans only the new tail, and saves it atomically. `FactStore` does not maintain the index on append.
 
 The index does blocking file I/O. From async code, call it inside `tokio::task::spawn_blocking`.
+
+## Reverse index (`index` feature)
+
+`EntityIndex` answers "what is on X". `ReverseIndex` answers the other question, "who refers to X", without scanning the stream: for every ref target it lists the referring entities and their ref values, with whether each is still live and the positions of its lines. Plain refs and component refs are both indexed. It is built, updated, checked and saved like the entity index, in `<stream>.vaet`.
+
+```rust
+use stainless_facts::index::ReverseIndex;
+
+// Load `data.facts.vaet` and update it, or build it; saves it if anything changed.
+let (index, opened) = ReverseIndex::<Entity, Value>::open_or_build(store.path())?;
+
+// Which setlist items and playlists refer to this track now?
+for referrer in index.refs_to(&track) {
+    // referrer.source: &Entity   referrer.attr: RefAttr   referrer.kind: RefKind
+    // referrer.value: &Value     referrer.live: bool      referrer.positions: &[StreamPosition]
+}
+
+// Everyone who ever did, including retracted refs.
+let ever = index.ref_history(&track).count();
+
+// Competing `Replaces` claims on a track.
+let claims = index.refs_to(&track).filter(|r| r.attr == RefAttr::Replaces).count();
+
+// Who owns this entity through component refs: Owner::{One, Orphan, Conflicted}.
+let owner = index.owner(&entry);
+
+// The lines themselves: every line of every referrer, live or not, in log order.
+let lines = index.read_referrers::<String, _>(store.path(), &track)?;
+for fact in lines {
+    let fact = fact?;                          // inner Result: one per line
+    // fold them, or filter by `refs_to`, to get the current state
+}
+```
+
+`ReverseIndex::<E, V>` needs `V: RefSchema<E>` and `Eq` (not `Hash`). `refs_to` lists the live referrers (the last line with that source and value is an Assert, as in ADR-001) and `ref_history` all of them, both in first-appearance order. A `Referrer` is identified by `(source, value)`, so one source can refer to a target through several attributes, each a referrer of its own. `Referrer` is `#[non_exhaustive]`: read its fields, and use `..` to destructure. `owner` gives the same answer as `RefIndex::owner` after a fold of the stream. `targets()` lists the indexed targets, which stay listed when no referrer is live. `sidecar_path` gives `<stream>.vaet`, and `load`, `save`, `update`, `end`, `indexed` and `skipped` work as for `EntityIndex`.
+
+`read_referrers` reads only the referrers' positions, and checks that each line still has its referrer's source and value (else `IndexError::Stale(Staleness::Moved)`). Lines appended after the index's `end` are not included; `update` first to include them.
+
+### What it sees and when it rebuilds
+
+Unlike `EntityIndex`, the reverse index is not V-blind: it reads the entity and the attribute's tag of each line (`peek_entity_and_tag`) and skips lines whose tag is not in `RefSchema::REF_TAGS`. A ref-tagged line is decoded; one that does not decode is listed by `skipped()`. So refs inside unknown attributes (`Attr::Unknown`) are invisible until you upgrade to a reader that knows them; the index then rebuilds.
+
+The sidecar records the entity type, the value type, the sorted ref tags and `SchemaVersion::SCHEMA_VERSION` (`ReverseIndex` needs your value type to implement `SchemaVersion`; an empty `impl` will do). A sidecar for others is not loaded (`IndexError::HeaderMismatch`, or `EntityTypeMismatch` for the entity type) and `open_or_build` rebuilds. Bump `SCHEMA_VERSION` (default `0`) when what a ref attribute's payload means changes while its tag and the value type's name stay the same, for example a ref that moves to another field. A payload that old lines no longer decode with needs no bump: the first `update` after a `load` re-checks the skipped lines, and if one now decodes the index is rebuilt with `Staleness::SchemaChanged`. Truncated, Replaced and Moved are as for `EntityIndex`, with the same cheap-not-exhaustive check.
+
+Pruning needs nothing special: a prune rewrites the stream, the check sees it, and the next `update` or `open_or_build` rebuilds.
+
+### Routing lines by attribute
+
+`peek_entity_and_tag` is public, for a router that wants the entity and the attribute's tag without knowing the value type:
+
+```rust
+let (entity, tag): (String, String) = stainless_facts::peek_entity_and_tag(&line)?;
+```
+
+## Value index (`index` feature)
+
+`ValueIndex` answers "which entity has this value?" without scanning the stream: which track has this ISRC, this content hash, this purchase id. For each attribute you opt in, by tag, and each of its values, it lists the entities holding it, with whether the value is still live on each and the positions of its lines. As in Datomic, where AVET covers only attributes with `:db/index`, you choose the attributes: indexing every value would bloat the sidecar. It is built, updated, checked and saved like the entity index, in `<stream>.avet`.
+
+```rust
+use stainless_facts::index::ValueIndex;
+
+// `Value` derives `Eq` and `Hash`, and implements `stainless_facts::SchemaVersion`
+// (an empty `impl` will do).
+// Load `data.facts.avet` and update it, or build it, for two attributes;
+// saves it if anything changed.
+let (index, opened) =
+    ValueIndex::<Entity, Value, String>::open_or_build(store.path(), ["Isrc", "ContentHash"])?;
+
+// Which track has this ISRC now? The value is the attribute's payload.
+for holder in index.holders("Isrc", "USRC17607839")? {
+    // holder.entity: &Entity   holder.live: bool   holder.positions: &[StreamPosition]
+}
+
+// Or look up by a whole value. Integers wider than 64 bits stay exact.
+let tracks: Vec<&Entity> = index.holders_of(&Value::ContentHash(hash))?.map(|h| h.entity).collect();
+
+// Everyone who ever had it, including retracted values.
+let ever = index.history("Isrc", "USRC17607839")?.count();
+
+// An attribute that is not opted in is an error, not an empty answer.
+assert!(matches!(index.holders("Title", "Song"), Err(IndexError::NotIndexed { .. })));
+```
+
+`holders` lists the live holders (the last line with that entity and value is an Assert, as in ADR-001) and `history` all of them, both in first-appearance order. `holders(tag, &payload)` decodes `{"t": tag, "v": payload}` as a line's attribute is decoded, so `tag` may be a serde alias and a payload your value type does not take is looked up as the unknown attribute it is (this assumes an adjacently tagged value type, `#[serde(tag = "t", content = "v")]`; for one tagged otherwise, use `holders_of`); `holders_of` and `history_of` take a whole value, and `holders_of_attr` and `history_of_attr` an `Attr<V>` as a reader decoded it. A payload that does not serialize, or does not decode as an attribute, is `IndexError::InvalidValue`, whose `reason` says why. serde_json writes a non-finite float as `null`, so `holders("Score", &f64::NAN)` looks up `null`. `values(tag)` lists the distinct values of a tag (`HeldValue`: the value as a reader decodes it, a `&Attr<V>`, and its holders), and `tags()` the opted-in tags, sorted. An opted-in tag that is only an alias has no values. `Holder` and `HeldValue` are `#[non_exhaustive]`: read their fields, and use `..` to destructure. `sidecar_path` gives `<stream>.avet`, `load` takes the tags as `open_or_build` does, and `save`, `update`, `end`, `indexed` and `skipped` work as for `EntityIndex`.
+
+### Agreeing with the reader
+
+The value and attribute indexes answer as a reader of the stream does: decode each line as an `OpenFact<E, V, S>`, keep the lines it accepts, and fold each entity's attribute into a `LiveSet`. A value is live on an entity in the index exactly when it is in that `LiveSet`. So both take your entity, value and provenance types, `ValueIndex<E, V, S>` and `AttributeIndex<E, V, S>`, with `V: Serialize + DeserializeOwned + Eq + Hash + Clone + SchemaVersion`:
+
+- A line the reader rejects is listed by `skipped()`: one that does not parse, whose entity, timestamp, provenance or operation does not decode, or whose attribute is neither a value of `V` nor an unknown attribute (an object with a string `t`, an optional `v` and no other key). Each line is decoded with the reader's own code path, so the lines accepted are exactly the reader's.
+- Values are told apart by `Attr<V>`'s own `Eq`, as a `LiveSet` tells them apart: `V`'s `Eq` for a value of `V`, `serde_json::Value`'s for an unknown attribute's `v`. So serde's aliases, extra keys of an adjacently tagged attribute, the sequence form `["Isrc", "US1"]`, a `v` written before its `t`, a set listed in another order and a field left out for its default all mean what they mean to the reader: an Assert under `"ISRC"` and a Retract under `"Isrc"` cancel each other. As for a `LiveSet`, `V` must be `Eq`, and also `Hash`: a value type with a `f64` or a `HashSet` field does not compile with these indexes, rather than give answers that differ from the reader's (use a `BTreeSet`, or an ordered float wrapper).
+- An attribute's tag is the `t` of its serialized form. The tags you opt in are serialized names: opting in an alias matches nothing, and lines written under an alias are indexed under the name `V` serializes.
+- The sidecar stores every value, of `V` or unknown, as the attribute text of the line it was first read from, and decodes it back on `load` as the reader does, so it is exactly what the reader read whatever `V`'s serialization does (a `skip_serializing` field another writer set, a float that does not read back exactly). `V` is serialized only to learn a value's tag. A value of `V` with no tag (it does not serialize as an object with a string `t`, a bug in the value type such as an untagged variant) is never skipped silently by the attribute index: `build` and `update` fail with `IndexError::UnindexableLine` at its position. The value index ignores such a line, as it cannot be under an opted-in tag.
+
+### What it sees and when it rebuilds
+
+The sidecar records the entity, value and provenance types (`type_name`), `SchemaVersion::SCHEMA_VERSION`, the sorted opted-in tags, the version of this crate's decoding (`decode_version`) and, as a safety net against serde_json features changing how numbers and keys are read, the round trip of a fixed JSON sample (`probe`). A sidecar for others is not loaded (`IndexError::HeaderMismatch`, or `EntityTypeMismatch` for the entity type) and `open_or_build` rebuilds, so changing the tags you pass rebuilds the index once.
+
+`load` decodes every stored value's line text again, as the reader does: a field added with a default needs nothing, and a stored value that now decodes differently (a variant removed, a payload type changed, an alias removed, a variant renamed with its old name kept as an alias, so that the value is now under another tag, an unknown attribute that `V` now knows) or now equals another stored value fails the load with `Staleness::SchemaChanged`, so `open_or_build` rebuilds without a version bump. The index also records the lines it read as attributes `V` does not know, opted in or not. The first `update` after a `load` re-checks them with the skipped lines: if one now decodes as a value of `V`, or a skipped line is now accepted, the index is rebuilt with `Staleness::SchemaChanged`. So adding a variant to your value type needs nothing. A change in place (same type name) that makes a line read differently while every stored value still decodes the same does need a bump of `SCHEMA_VERSION` (default `0`) in your `impl SchemaVersion`, or deleting the sidecar: a value that means something else, an alias removed or a field added (the old type ignored it, the new one reads it) that a line other than a stored value's first carries, or an entity or provenance type whose `Deserialize` rejects lines it accepted. Truncated and Replaced are as for `EntityIndex`; there is no read path, so no `Moved`. Pruning needs nothing special.
+
+## Attribute index (`index` feature)
+
+`AttributeIndex` answers "which entities have this attribute?" without scanning the stream: every track with a content hash, every entity with a pending purchase, every unknown attribute an older reader left behind. For every attribute, by tag, it lists the entities seen with it, the values live on each now, and the positions of their lines. Unlike the value index there is nothing to opt in: every attribute is indexed, but only the live values are kept, so the sidecar grows with the current state and the number of lines, not with every value ever written. It is built, updated, checked and saved like the entity index, in `<stream>.aevt`, and agrees with the reader as the value index does (see [Agreeing with the reader](#agreeing-with-the-reader)).
+
+```rust
+use stainless_facts::index::AttributeIndex;
+
+// Load `data.facts.aevt` and update it, or build it; saves it if anything changed.
+let (index, opened) = AttributeIndex::<Entity, Value, String>::open_or_build(store.path())?;
+
+// Which entities have a content hash now?
+for holding in index.entities_with("ContentHash") {
+    // holding.entity: &Entity   holding.live: bool   holding.positions: &[StreamPosition]
+    // The live values as a reader decodes them, in the order of its LiveSet.
+    let hashes: Vec<&Attr<Value>> = index.live_values("ContentHash", holding.entity).collect();
+}
+
+// Everyone who ever had one, including entities whose values were all retracted.
+let ever = index.history("ContentHash").count();
+
+// One entity: does it have the attribute, and which attributes does it have?
+let hashed = index.has("ContentHash", &track);
+let attrs: Vec<&str> = index.attributes_of(&track).collect();
+```
+
+`entities_with` lists the entities that have the attribute now (at least one value is live: the last line with that entity and value is an Assert, as in ADR-001) and `history` every entity seen with it, both in first-appearance order. An Assert of a value already live and a Retract of a value that is not live change nothing but the positions. `live_values` gives the live values of one entity (`&Attr<V>`, as a reader decodes them) in exactly the order `LiveSet::iter` gives for a fold of the same lines: by the timestamp of the Assert that made each live, then log order, so a backdated Assert comes first. `has` says whether there are any. `attributes_of` lists the tags an entity has now, from memory, one lookup per distinct tag. `tags()` lists every serialized tag seen, in first-appearance order. A tag that never appeared is simply empty: every tag is indexed, so there is no `NotIndexed` here. `Holding` is `#[non_exhaustive]`: read its fields, and use `..` to destructure. `sidecar_path` gives `<stream>.aevt`, and `load`, `save`, `update`, `end`, `indexed` and `skipped` work as for `EntityIndex`.
+
+### What it sees and when it rebuilds
+
+As for the value index: the sidecar records the entity, value and provenance types, `SchemaVersion::SCHEMA_VERSION`, `decode_version` and the `probe` (but no tags), and a sidecar for others is rebuilt; `load` decodes the stored live values again and fails with `SchemaChanged` if one no longer decodes; and a variant added to your value type rebuilds with `SchemaChanged` on the first `update` after a `load` (or at the `load`, if a value it now decodes is live). The same changes need a `SCHEMA_VERSION` bump. Truncated and Replaced are as for `EntityIndex`; there is no read path, so no `Moved`. Pruning needs nothing special.
 
 ## Pruning
 
