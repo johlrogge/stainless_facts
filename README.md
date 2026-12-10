@@ -47,26 +47,26 @@ Enable additional features as needed:
 # Cargo.toml
 
 # Core only (no file I/O)
-stainless-facts = "0.5"
+stainless-facts = "0.6"
 
 # With synchronous I/O
-stainless-facts = { version = "0.5", features = ["io"] }
+stainless-facts = { version = "0.6", features = ["io"] }
 
 # With the entity index
-stainless-facts = { version = "0.5", features = ["index"] }
+stainless-facts = { version = "0.6", features = ["index"] }
 
 # With async I/O
-stainless-facts = { version = "0.5", features = ["tokio"] }
+stainless-facts = { version = "0.6", features = ["tokio"] }
 ```
 
 ## Installation
 
 ```toml
 [dependencies]
-stainless-facts = "0.5"
+stainless-facts = "0.6"
 
 # To use FactStore or the stream reader/writer:
-# stainless-facts = { version = "0.5", features = ["io"] }
+# stainless-facts = { version = "0.6", features = ["io"] }
 ```
 
 ## Serialization Contract
@@ -216,7 +216,7 @@ fn main() {
 
 ## Using FactStore
 
-`FactStore` requires the `io` feature (`stainless-facts = { version = "0.5", features = ["io"] }`), as do the examples in this section and the sync and thread-safety sections below; only the line codec works without it. It provides persistent, thread-safe fact storage with incremental synchronization:
+`FactStore` requires the `io` feature (`stainless-facts = { version = "0.6", features = ["io"] }`), as do the examples in this section and the sync and thread-safety sections below; only the line codec works without it. It provides persistent, thread-safe fact storage with incremental synchronization:
 
 ```rust
 use stainless_facts::{Fact, FactStore, Operation};
