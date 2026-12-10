@@ -3,7 +3,7 @@
 use super::attr_lines::{
     assert, f_at, isrc, line, note_line, raw_line, read_as, render, retract, stream, stream_of,
     tag_of, tags, temp_stream, ts, Id, Item, Lossy, Mixed, Stream, Val, ValC, ValLess, ValNext,
-    ValV1, IDS, PITCH,
+    ValV1, WithOther, WithOtherNext, IDS, PITCH,
 };
 use super::{append, extended, file_len, pos, Wide, BIG};
 use crate::index::attr_line::probe;
@@ -466,7 +466,7 @@ fn sidecar_is_the_documented_json_object() {
             "value_type": std::any::type_name::<Val>(),
             "source_type": std::any::type_name::<String>(),
             "schema_version": 0,
-            "decode_version": 1,
+            "decode_version": 2,
             "probe": probe(),
             "end": end,
             "anchor": {"len": end, "fnv1a64": fnv1a64(&bytes)},
@@ -482,6 +482,7 @@ fn sidecar_is_the_documented_json_object() {
                     ["Mood", [[4, 1, [[{"t": "Mood", "v": 1}, false, ts(0), 0]], [o(4)]]]],
                 ],
                 "unknown": [o(4)],
+                "retagged": [],
             },
         })
     );
@@ -540,7 +541,7 @@ fn golden_sidecar() -> String {
         concat!(
             r#"{{"format":"stainless-facts/attribute-index","version":1,"#,
             r#""entity_type":"{}","value_type":"{}","source_type":"{}","schema_version":0,"#,
-            r#""decode_version":1,"probe":"{{\"a\":{{\"x\":true,\"y\":null}},"#,
+            r#""decode_version":2,"probe":"{{\"a\":{{\"x\":true,\"y\":null}},"#,
             r#"\"b\":[1.0,-0.0,100.0,1.5e-7,0.30000000000000004,1.2345678901234568e29,1e21,\"é/\"]}}","#,
             r#""end":585,"anchor":{{"len":585,"fnv1a64":{}}},"#,
             r#""indexed":8,"skipped":[135],"#,
@@ -552,7 +553,7 @@ fn golden_sidecar() -> String {
             r#"["Big",[[4,1,[[{{"t":"Big","v":340282366920938463463374607431768211455}},true,"2024-01-15T10:00:00Z",0]],[351]]]],"#,
             r#"["Rating",[[5,1,[[{{"t":"Rating","v":5}},false,"2024-01-15T10:00:00Z",0]],[449]]]],"#,
             r#"["Tags",[[8,1,[[{{"t":"Tags","v":["b","a","b"]}},true,"2024-01-15T10:00:00Z",0]],[512]]]]],"#,
-            r#""unknown":[449]}}}}"#,
+            r#""unknown":[449],"retagged":[67]}}}}"#,
         ),
         std::any::type_name::<Id>(),
         std::any::type_name::<Val>(),
@@ -639,10 +640,10 @@ fn load_rejects_each_kind_of_bad_header() {
         "0",
     );
     assert_header_mismatch(
-        load_edited(|j| j["decode_version"] = 2.into()),
+        load_edited(|j| j["decode_version"] = 1.into()),
         "decode_version",
-        "2",
         "1",
+        "2",
     );
     assert_header_mismatch(
         load_edited(|j| j["probe"] = "[]".into()),
@@ -938,6 +939,67 @@ fn a_wider_entity_type_rebuilds_with_schema_changed() {
         wide,
         AttributeIndex::<Wide, Val, String>::build(&path).unwrap()
     );
+}
+
+/// The lines of the catch-all tests: under [`WithOther`], `Live` and
+/// `Mood` are both `Other`, so the retract cancels the assert and nothing
+/// is live or stored; under [`WithOtherNext`], `Live` is live.
+fn catch_all_retracted() -> Vec<String> {
+    vec![
+        raw_line(1, r#"{"t":"Isrc","v":"US1"}"#, "Assert"),
+        raw_line(2, r#"{"t":"Live"}"#, "Assert"),
+        raw_line(2, r#"{"t":"Mood","v":null}"#, "Retract"),
+    ]
+}
+
+/// A catch-all variant reads a tag `V` does not know as known, so the line
+/// is not unknown; it is recorded as retagged, and a variant added for it
+/// rebuilds the index on the next update.
+#[test]
+fn a_variant_added_beside_a_catch_all_rebuilds_with_schema_changed() {
+    let (_dir, path, p) = stream_of(&catch_all_retracted());
+    let index = AttributeIndex::<Id, WithOther, String>::build(&path).unwrap();
+    assert!(index.0.entries.unknown.is_empty());
+    assert_eq!(index.0.entries.retagged, [p[1], p[2]]);
+    assert_eq!(index.live_values("Other", &2).len(), 0);
+    relabel(
+        &path,
+        index.sidecar_bytes().unwrap(),
+        "value_type",
+        std::any::type_name::<WithOther>(),
+        std::any::type_name::<WithOtherNext>(),
+    );
+    let mut next =
+        AttributeIndex::<Id, WithOtherNext, String>::load(Index::sidecar_path(&path)).unwrap();
+    assert_eq!(
+        next.update(&path).unwrap(),
+        Update::Rebuilt {
+            reason: Staleness::SchemaChanged { at: p[1] },
+            indexed: 3,
+            skipped: 0
+        }
+    );
+    assert_eq!(
+        next,
+        AttributeIndex::<Id, WithOtherNext, String>::build(&path).unwrap()
+    );
+    assert_eq!(next.live_values("Live", &2).len(), 1);
+    assert_eq!(next.0.entries.retagged, [p[2]]);
+
+    // Still a catch-all line to the new type: checked once, no rebuild.
+    let lines = catch_all_retracted();
+    let (_dir, path, _) = stream_of(&[lines[0].clone(), lines[2].clone()]);
+    let index = AttributeIndex::<Id, WithOther, String>::build(&path).unwrap();
+    relabel(
+        &path,
+        index.sidecar_bytes().unwrap(),
+        "value_type",
+        std::any::type_name::<WithOther>(),
+        std::any::type_name::<WithOtherNext>(),
+    );
+    let mut next =
+        AttributeIndex::<Id, WithOtherNext, String>::load(Index::sidecar_path(&path)).unwrap();
+    assert_eq!(next.update(&path).unwrap(), extended(0, 0, false));
 }
 
 #[test]

@@ -164,6 +164,7 @@ where
 {
     const FORMAT: &'static str = "stainless-facts/reverse-index";
     const VERSION: u64 = 1;
+
     const SUFFIX: &'static str = ".vaet";
 
     type Header = VaetHeader;

@@ -25,6 +25,7 @@ Facts are aggregated into useful data structures using the `FactAggregator` trai
 - **I/O Support** (optional, `io` feature): Thread-safe fact storage with `FactStore`
 - **Entity Index** (optional, `index` feature): Read one entity's facts without scanning the stream
 - **Reverse Index** (optional, `index` feature): Find who refers to an entity, live or historically; see [Reverse index](#reverse-index-index-feature)
+- **Checkpointed projections** (optional, `index` feature): Save a fold next to the stream and resume it, reading only the new lines; see [Checkpointed projections](#checkpointed-projections-index-feature)
 - **Pruning**: Compact a stream to what is still live, by a rule you choose (planner in core, file rewrite with `io`); see [Pruning](#pruning)
 - **Entity Folding**: Read several entities as one (a re-hashed file, a duplicate identity) through a plain ref fact, as a view; nothing is rewritten and retracting the edge un-folds; see [Entity folding](#entity-folding)
 - **Incremental Sync**: Efficiently iterate from any timestamp for distributed systems
@@ -40,7 +41,7 @@ By default (`default = []`), stainless-facts provides only the core fact types a
 Enable additional features as needed:
 
 - **`io`**: Enables `FactStore`, `FactStreamReader`/`FactStreamWriter` (and their error types) and synchronous file I/O (adds `fs2`, `parking_lot` and `thiserror` dependencies)
-- **`index`**: Enables `EntityIndex`, `read_subtree`, `ReverseIndex`, `ValueIndex` and `AttributeIndex`, rebuildable position indexes by entity, by ref target, by attribute value and by attribute (implies `io`, not `tokio`)
+- **`index`**: Enables `EntityIndex`, `read_subtree`, `ReverseIndex`, `ValueIndex` and `AttributeIndex`, rebuildable position indexes by entity, by ref target, by attribute value and by attribute, and `Checkpointed` projections (implies `io`, not `tokio`)
 - **`tokio`**: Enables async I/O with tokio (implies `io`)
 
 ```toml
@@ -803,6 +804,110 @@ let attrs: Vec<&str> = index.attributes_of(&track).collect();
 ### What it sees and when it rebuilds
 
 As for the value index: the sidecar records the entity, value and provenance types, `SchemaVersion::SCHEMA_VERSION`, `decode_version` and the `probe` (but no tags), and a sidecar for others is rebuilt; `load` decodes the stored live values again and fails with `SchemaChanged` if one no longer decodes; and a variant added to your value type rebuilds with `SchemaChanged` on the first `update` after a `load` (or at the `load`, if a value it now decodes is live). The same changes need a `SCHEMA_VERSION` bump. Truncated and Replaced are as for `EntityIndex`; there is no read path, so no `Moved`. Pruning needs nothing special.
+
+## Checkpointed projections (`index` feature)
+
+A process that folds the whole stream at every start (a CLI, a node after a restart) re-reads every line it has already seen. `Checkpointed` saves the fold next to the stream, `<stream>.proj.<name>`, and on the next open loads it and reads only the lines appended since. It reuses the indexes' machinery: the stream is checked before each use, saves are atomic, and anything that would make the saved fold differ from a fresh one rebuilds it from the stream. See [ADR-007](docs/adr/007-projections-and-checkpoints.md).
+
+### Make an existing aggregator resume
+
+An aggregator you already fold with `aggregate_facts_into` needs three things to resume instead of re-reading:
+
+1. `Serialize` and `Deserialize` on the aggregator (it is the saved state), and `Default`.
+2. `SchemaVersion` on the value type (an empty `impl` will do).
+3. `Checkpointed<Aggregates<E, A>, E, V, S>` instead of the `HashMap` and the read loop, with a `CheckpointId`: a name for its file and a version you bump when the aggregator changes.
+
+Before, every start reads the whole stream:
+
+```rust
+let mut tracks: HashMap<String, Track> = HashMap::new();
+let reader = FactStreamReader::<String, Attr<MusicValue>, String>::open("music.facts")?;
+// ... fold every line with aggregate_open_facts_into
+```
+
+After, the first start reads it once and saves `music.facts.proj.tracks`; later starts read only the new lines:
+
+```rust
+use serde::{Deserialize, Serialize};
+use stainless_facts::index::{Aggregates, CheckpointId, Checkpointed};
+use stainless_facts::{FactAggregator, SchemaVersion};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v")]
+enum MusicValue {
+    Bpm(u16),
+    Tag(String),
+}
+
+impl SchemaVersion for MusicValue {}
+
+// The aggregator you already had, now Serialize + Deserialize.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Track {
+    bpm: Option<u16>,
+    tags: Vec<String>,
+}
+
+impl FactAggregator<String, MusicValue, String> for Track {
+    fn assert(&mut self, value: &MusicValue, _: &String) {
+        match value {
+            MusicValue::Bpm(bpm) => self.bpm = Some(*bpm),
+            MusicValue::Tag(tag) if !self.tags.contains(tag) => self.tags.push(tag.clone()),
+            MusicValue::Tag(_) => {}
+        }
+    }
+    fn retract(&mut self, value: &MusicValue, _: &String) {
+        match value {
+            MusicValue::Bpm(bpm) if self.bpm == Some(*bpm) => self.bpm = None,
+            MusicValue::Tag(tag) => self.tags.retain(|t| t != tag),
+            MusicValue::Bpm(_) => {}
+        }
+    }
+}
+
+type Tracks = Checkpointed<Aggregates<String, Track>, String, MusicValue, String>;
+
+// The file is `music.facts.proj.tracks`. Bump the 1 when what `Track`
+// does with a fact changes: the checkpoint is then rebuilt.
+let id = CheckpointId::new("tracks", 1)?;
+
+// Load the checkpoint and read what was appended since, or build it from
+// the stream if it is missing or unusable; saves it if anything changed.
+let (mut tracks, opened) = Tracks::open_or_build("music.facts", id.clone())?;
+
+let track = tracks.get().get("track1");          // Option<&Track>: it reads like the HashMap
+let changed = tracks.get_mut().take_touched();   // the entities the lines read just now changed
+
+// In a long-running process: read new lines in memory, save when you like.
+let update = tracks.update("music.facts")?;
+tracks.save(Tracks::checkpoint_path("music.facts", &id)?)?;
+```
+
+`opened` says whether the checkpoint was loaded, extended or rebuilt, and why, and whether the save succeeded (a failed save is not an error: the fold is current and the next open tries again). After a rebuild (`Opened::Built`, or `Update::Rebuilt`) treat every entity as changed.
+
+Give each aggregator of a stream its own name. The name is safe in a file name by construction: ASCII letters, digits, `-`, `_` and `.`, not first `.` (`CheckpointId::new` fails with `IndexError::InvalidName` otherwise). The name, the version and the type name of the aggregator are recorded, so a checkpoint is never resumed by another id or aggregator type; a change inside your `Track` cannot be seen, which is what the version is for. A field added with `#[serde(default)]` that old facts would not have set needs no bump. Names that differ only in case share a file on a case-insensitive filesystem (macOS, Windows), so keep them unique ignoring case. `open_or_build_at` takes an explicit path, to keep checkpoints elsewhere; it refuses a path that is the stream itself (`IndexError::SidecarIsStream`, also through a symlink or hard link), and it does not replace a file there that it did not write (it returns the fold with `Saved::Failed(IndexError::ForeignFile)`).
+
+### Your own fold
+
+For a fold that is not one aggregate per entity, implement `Checkpointable<E, V, S>`: a `NAME` (it names the file), a `VERSION` you bump when the fold's logic changes, `origin`, `resume` from the saved `Checkpoint`, and `observe`, which takes each `OpenFact` by value. The trait docs have a complete example. Override `name` and `version` to take them from the configuration when one type serves several projections of a stream. `Folding` and `FoldingAggregates` are checkpointable too, with `(CheckpointId, FoldPolicy)` as configuration: the policy is not saved, so bump the version when you change it.
+
+Keep the contract: `observe` depends only on the facts and their order (no clock, no randomness), the state resumes to what it serialized, and it serializes in a fixed order (sorted maps). `index::projection_laws::check_laws` checks the laws for your projection over a stream you give it, from a plain unit test:
+
+```rust
+use stainless_facts::index::projection_laws::check_laws;
+
+// The stream as bytes: include retracts, attributes your value type does
+// not know, lines no reader accepts and a torn last line.
+check_laws::<Aggregates<String, Track>, String, MusicValue, String>(stream, CheckpointId::new("tracks", 1)?)?;
+```
+
+A violation names the law, the line boundary and the two states that differ.
+
+### When it rebuilds
+
+As for the indexes, the checkpoint is rebuilt when the stream was truncated or replaced, when the file is torn, and when it was saved for another name, version, projection, entity, value, provenance or checkpoint type, `SCHEMA_VERSION` or decoding. The checkpoint also records the lines the reader rejected, the lines it read as attributes your value type did not know, and the lines your value type read under another tag than their own (a `#[serde(other)]` catch-all, or an alias); if one of them reads differently after an upgrade, the next update rebuilds with `Staleness::SchemaChanged`. So adding a variant to your value type needs nothing: facts a newer writer added are seen by the new reader. A change that no recorded line reveals (a payload that still decodes but means something else) needs a version or `SCHEMA_VERSION` bump.
+
+A resumed fold agrees with a fresh one also for values that do not read back as themselves: a `Folding` checkpoint keeps whether each value was known (an unknown attribute whose `v` had a duplicate key serializes like the known value without it), and floats are read correctly rounded, so a float written and read again is the same float.
 
 ## Pruning
 

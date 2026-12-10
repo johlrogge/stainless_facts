@@ -61,7 +61,8 @@ impl<V: Eq + Clone> AttrRef<'_, V> {
 /// by index into `values`.
 ///
 /// It is plain data, `Serialize` and `Deserialize`, so it can be part of a
-/// checkpoint; deserializing does not validate it.
+/// checkpoint; deserializing does not validate it. See [`stored_values`]
+/// for how the values are stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "V: Serialize, S: Serialize",
@@ -70,9 +71,75 @@ impl<V: Eq + Clone> AttrRef<'_, V> {
 pub(crate) struct Ledger<V, S> {
     /// Every distinct value seen on the entity, in first-seen order. A
     /// value's index is its group id.
+    #[serde(with = "stored_values")]
     values: Vec<Attr<V>>,
     /// The live group ids, under the ADR-001 rule.
     live: LiveSet<usize, S>,
+}
+
+/// How a ledger stores its values, so that each reads back as what it was.
+///
+/// A known value is stored as `V` serializes it, as before. An unknown
+/// attribute is stored as `{"unknown": {"t": .., "v": ..}}`: stored plainly
+/// (`{"t": .., "v": ..}`, as before 0.7) it would read back as a known
+/// value whenever `V` decodes its JSON, though the reader had not decoded
+/// it as one (a `v` with a duplicate key, say). A value of `V` is never in
+/// the tagged form: the serialization contract has `V` write an object
+/// with a `t`.
+///
+/// Reading accepts both forms: the tagged form is an unknown attribute,
+/// and a plain value is read as an [`Attr`] is (a value of `V` if it
+/// decodes, else unknown), so checkpoints written before still load, as
+/// they did. JSON only, as [`Attr`] is.
+mod stored_values {
+    use crate::{Attr, UnknownAttribute};
+    use serde::de::{DeserializeOwned, Error as _};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::value::RawValue;
+
+    /// One value as stored.
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum StoredRef<'a, V> {
+        Known(&'a V),
+        Unknown { unknown: &'a UnknownAttribute },
+    }
+
+    /// The tagged form of an unknown attribute.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TaggedUnknown {
+        unknown: UnknownAttribute,
+    }
+
+    pub(super) fn serialize<V: Serialize, Ser: Serializer>(
+        values: &[Attr<V>],
+        serializer: Ser,
+    ) -> Result<Ser::Ok, Ser::Error> {
+        serializer.collect_seq(values.iter().map(|value| match value {
+            Attr::Known(known) => StoredRef::Known(known),
+            Attr::Unknown(unknown) => StoredRef::Unknown { unknown },
+        }))
+    }
+
+    pub(super) fn deserialize<'de, V: DeserializeOwned, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Attr<V>>, D::Error> {
+        // Raw text, as for `Attr`: a `serde_json::Value` would lose
+        // integers wider than 64 bits before `V` sees them.
+        let raw = Vec::<Box<RawValue>>::deserialize(deserializer)?;
+        raw.iter()
+            .map(|raw| read(raw.get()).map_err(D::Error::custom))
+            .collect()
+    }
+
+    /// One stored value, in either form.
+    pub(super) fn read<V: DeserializeOwned>(raw: &str) -> serde_json::Result<Attr<V>> {
+        if let Ok(TaggedUnknown { unknown }) = serde_json::from_str(raw) {
+            return Ok(Attr::Unknown(unknown));
+        }
+        Attr::from_json_str(raw)
+    }
 }
 
 impl<V, S> Default for Ledger<V, S> {
@@ -176,6 +243,56 @@ mod tests {
         assert_eq!(insert(&mut ledger, 3), (1, true));
         assert_eq!(insert(&mut ledger, 7), (0, false));
         assert_eq!(ledger.values(), &[Attr::Known(7), Attr::Known(3)]);
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "t", content = "v")]
+    enum Tv {
+        Meta { a: u8 },
+    }
+
+    fn unknown(t: &str, v: serde_json::Value) -> Attr<Tv> {
+        Attr::Unknown(UnknownAttribute { t: t.to_owned(), v })
+    }
+
+    /// An unknown attribute whose JSON `Tv` decodes (the reader read it
+    /// with a duplicate key) reads back unknown, and a known value is
+    /// stored as `Tv` serializes it.
+    #[test]
+    fn values_read_back_as_they_were() {
+        let mut ledger: Ledger<Tv, String> = Ledger::new();
+        for value in [
+            Attr::Known(Tv::Meta { a: 1 }),
+            unknown("Meta", serde_json::json!({"a": 1})),
+            unknown("New", serde_json::json!(2)),
+        ] {
+            let _ = ledger.group_or_insert(|v| *v == value, || value.clone());
+        }
+        let json = serde_json::to_string(&ledger).unwrap();
+        assert_eq!(
+            json,
+            r#"{"values":[{"t":"Meta","v":{"a":1}},{"unknown":{"t":"Meta","v":{"a":1}}},{"unknown":{"t":"New","v":2}}],"live":{"live":[],"next_seq":0}}"#
+        );
+        let back: Ledger<Tv, String> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ledger);
+    }
+
+    /// A ledger stored before 0.7, with unknown attributes in the plain
+    /// form, reads as it did: a value of `Tv` if it decodes, else unknown.
+    #[test]
+    fn values_in_the_plain_form_read_as_before() {
+        let json = r#"{"values":[{"t":"Meta","v":{"a":1}},{"t":"New","v":2}],"live":{"live":[],"next_seq":0}}"#;
+        let ledger: Ledger<Tv, String> = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            ledger.values(),
+            &[
+                Attr::Known(Tv::Meta { a: 1 }),
+                unknown("New", serde_json::json!(2))
+            ]
+        );
+        // Not an attribute in either form.
+        assert!(stored_values::read::<Tv>(r#"{"unknown":{"t":"X"},"t":"Y"}"#).is_err());
+        assert!(stored_values::read::<Tv>("3").is_err());
     }
 
     #[test]

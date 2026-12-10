@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Checkpointed projections (`index` feature, #18, ADR-007, README "Checkpointed projections"): a fold of a stream saved next to it, in `<stream>.proj.<name>`, and resumed by reading only the lines appended since
+  - `Checkpointable<E, V, S>`: the trait for a fold that can be checkpointed (`Checkpoint`, `Config`, `NAME`, `VERSION`, `origin`, `resume`, `observe`, which takes each `OpenFact` by value, and `name` and `version`, which take the name and version from the configuration and default to `NAME` and `VERSION`)
+  - `Checkpointed<P, E, V, S>`: drives a projection with the sidecar machinery of the indexes. `open_or_build`, `open_or_build_at` (a checkpoint file of your choosing), `build`, `load`, `save`, `update`, `checkpoint_path`, `get`, `get_mut`, `end`, `observed`, `skipped` and `into_inner`. Each line is decoded as an `OpenFact<E, V, S>` reader decodes it; the checkpoint records the projection's name and version, the type names of the projection, `E`, `V`, `S` and the checkpoint, `SchemaVersion::SCHEMA_VERSION` and the crate's decoding, and is rebuilt when any differ, when the stream was truncated or replaced, when the file is torn, or (`Staleness::SchemaChanged`) when a line the reader rejected, read as an unknown attribute, or read as a known value under another tag than its own reads differently after a load. Needs `V: Serialize + DeserializeOwned + SchemaVersion`
+  - `CheckpointId`: the name (it names the file) and version of one use of a ready-made projection; the configuration of `Aggregates`, and with the `FoldPolicy` of `Folding` and `FoldingAggregates`. Bump the version when the aggregator or the policy changes. Names that differ only in case share a file on a case-insensitive filesystem
+  - `Aggregates<E, A>`: any `FactAggregator` per entity as a projection, so an existing aggregator resumes with no rewrite (it needs `Serialize`, `Deserialize` and `Default`). It reads like the `HashMap<E, A>` and keeps the entities touched since `take_touched` (not checkpointed: a resumed `Aggregates` has touched nothing). It is its own checkpoint (`Serialize` and `Deserialize`, as a list of entity and aggregate pairs; a list naming an entity twice does not deserialize)
+  - `Checkpointable` impls for `Folding` and `FoldingAggregates`, configured with a `CheckpointId` and the `FoldPolicy`
+  - `index::projection_laws`: `check_laws`, `Law` and `LawViolation`, a test helper (no test framework needed) that checks the split, reader, rebuild and idempotence laws for your projection over a stream you give it
+  - `IndexError::InvalidName`: a checkpoint name that is not safe in a file name (only ASCII letters, digits, `-`, `_` and `.`, not first `.`, at most 255 bytes)
+  - `IndexError::SidecarIsStream`: the checkpoint path given is the stream itself (the same path, a symlink or a hard link to it), so nothing is opened or written
+  - `IndexError::ForeignFile`: `open_or_build_at` does not replace a file at the path you chose that this crate did not write (it does not start as a checkpoint does); it returns the projection with `Saved::Failed(ForeignFile)` instead
+- `FoldPolicy` is `Clone` whatever its type parameters (a clone shares the closures)
+
+### Changed
+- Floats are now read correctly rounded: serde_json's `float_roundtrip` feature is enabled. Before, a float could be read one ULP off, so a float written and read again (an unknown attribute's `v` in a checkpoint) need not be the same float. The value and attribute indexes record this in `decode_version`, now 2, so their sidecars are rebuilt once
+  - Cargo features unify, so this enables `float_roundtrip` for every use of serde_json in your build, not only this crate's: more correct, and float parsing is slower
+  - The minimum serde_json is now 1.0.54, the first release with `float_roundtrip`
+  - Checkpoints you saved yourself under 0.5 or 0.6 (a `FoldingCheckpoint`, `FoldingAggregatesCheckpoint` or a serialized aggregator) may hold floats read up to one ULP off, and unknown attributes resumed as known values (see Fixed); fold the stream again rather than resume them
+  - 0.6 cannot read a `FoldingCheckpoint` or `FoldingAggregatesCheckpoint` written by this release that holds an unknown attribute (it is stored tagged, see Fixed), so downgrading needs a fresh fold
+- The value and attribute index sidecars (`.avet`, `.aevt`) gain a `retagged` list in their entries (see Fixed). Sidecars of 0.6 are rebuilt once anyway (`decode_version`)
+
+### Fixed
+- The value index, the attribute index and checkpointed projections now notice a variant added beside a catch-all (`#[serde(other)]`, an untagged fallback variant): a line whose tag the value type reads as a known value under another tag (a catch-all, or an alias) is recorded and checked again on the first update after a load, and gives `Staleness::SchemaChanged` when it now reads differently. Before, such a line read as known, so it was not recorded as unknown, and a variant added for its tag went unnoticed, unlike a fold of the whole stream. A line read through an alias reads the same after a load, so it is checked once and causes no rebuild. Not detectable: an untagged catch-all that serializes the line's own tag back
+- A `Folding` or `FoldingAggregates` checkpoint (`FoldingCheckpoint`, `FoldingAggregatesCheckpoint`) now resumes an unknown attribute as unknown when `V` decodes its JSON (for example, the reader read it with a duplicate key in `v`, which `V` rejects, and its `v` holds the key once). Before, it resumed as the known value, which a later Retract of that value cancelled, unlike a fold of the whole stream. Unknown attributes are now stored as `{"unknown": {"t": .., "v": ..}}`; known values are stored as before, and checkpoints written before still load, as they did
+
+### Internal
+- The sidecar layer opens a sidecar at a given path and checks the indexed count per kind, so a projection kind fits it; the `.entities` and `.vaet` bytes are unchanged (golden tests), `.avet` and `.aevt` change only in `decode_version`, and the new `.proj.<name>` format is pinned by a golden test too
+- Property tests check the laws for `Aggregates`, `Folding` and `FoldingAggregates` with a real reader, also over a checkpoint saved before a variant was added, over unknown attributes with a duplicate key, and over unknown attributes holding floats written with 17 significant digits
+
 ## [0.6.0] - 2026-12-10
 
 ### Added

@@ -75,9 +75,9 @@ pub mod index;
 #[cfg(feature = "index")]
 #[cfg_attr(docsrs, doc(cfg(feature = "index")))]
 pub use index::{
-    read_subtree, AttributeIndex, EntityIndex, HeldValue, Holder, Holding, IndexError,
-    InvalidValueReason, Opened, Referrer, ReverseIndex, Saved, Staleness, Subtree, Unusable,
-    Update, ValueIndex,
+    read_subtree, Aggregates, AttributeIndex, CheckpointId, Checkpointable, Checkpointed,
+    EntityIndex, HeldValue, Holder, Holding, IndexError, InvalidValueReason, Opened, Referrer,
+    ReverseIndex, Saved, Staleness, Subtree, Unusable, Update, ValueIndex,
 };
 
 // Async I/O - only with tokio feature. `AsyncFactStore` reports errors as
@@ -1306,6 +1306,59 @@ mod tests {
         }
 
         type Open = OpenFact<String, Song, String>;
+
+        /// Float literals as a writer may write them: 17 to 19 significant
+        /// digits, many exponents, from a fixed-seed generator.
+        fn float_literals(n: usize) -> Vec<String> {
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            (0..n)
+                .map(|_| {
+                    let digits = 17 + (next() % 3) as usize;
+                    let mantissa: String = (0..digits)
+                        .map(|i| {
+                            let d = (next() % 10) as u8;
+                            char::from(b'0' + if i == 0 { d.max(1) } else { d })
+                        })
+                        .collect();
+                    let exponent = (next() % 600) as i64 - 300;
+                    format!("{}.{}e{exponent}", &mantissa[..1], &mantissa[1..])
+                })
+                .collect()
+        }
+
+        /// The reader parses a float to the nearest `f64`, as Rust's own
+        /// parser does (serde_json's `float_roundtrip`), so an unknown
+        /// attribute's `v` re-serialized and read again is equal to what
+        /// the reader read: a checkpoint resumes it exactly.
+        #[test]
+        fn floats_are_read_correctly_rounded_and_round_trip() {
+            // The shortest form of a float that serde_json's default parser
+            // reads 1 ULP off.
+            let literal = "2.8992814028881753e233";
+            let read: f64 = serde_json::from_str(literal).unwrap();
+            assert_eq!(read.to_bits(), literal.parse::<f64>().unwrap().to_bits());
+            assert_eq!(serde_json::to_string(&read).unwrap(), literal);
+
+            for literal in float_literals(20_000) {
+                let expected: f64 = literal.parse().unwrap();
+                let read: f64 = serde_json::from_str(&literal).unwrap();
+                assert_eq!(read.to_bits(), expected.to_bits(), "{literal}");
+
+                let line = format!(
+                    r#"["e",{{"t":"Score","v":{literal}}},"2024-01-15T10:00:00Z","me","Assert"]"#
+                );
+                let fact: Open = serde_json::from_str(&line).unwrap();
+                let again: Open =
+                    serde_json::from_str(&serde_json::to_string(&fact).unwrap()).unwrap();
+                assert_eq!(again, fact, "{literal}");
+            }
+        }
 
         #[derive(Debug, Clone, PartialEq)]
         enum Seen {

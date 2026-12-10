@@ -97,6 +97,42 @@ pub(super) enum ValLess {
 
 impl SchemaVersion for ValLess {}
 
+/// A value type with a catch-all: `#[serde(other)]` reads an attribute
+/// with any tag it does not know, and no `v` or a null one, as `Other`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v")]
+pub(super) enum WithOther {
+    Isrc(String),
+    #[serde(other)]
+    Other,
+}
+
+impl SchemaVersion for WithOther {}
+
+/// [`WithOther`] with a `Live` variant added: `{"t":"Live"}` is no longer
+/// `Other`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v")]
+pub(super) enum WithOtherNext {
+    Isrc(String),
+    Live,
+    #[serde(other)]
+    Other,
+}
+
+impl SchemaVersion for WithOtherNext {}
+
+/// The lines of the catch-all tests: a known value, then `Live` and `Mood`
+/// attributes, which [`WithOther`] reads as `Other`, and only `Mood` of
+/// which [`WithOtherNext`] reads as `Other`.
+pub(super) fn catch_all_lines() -> Vec<String> {
+    vec![
+        raw_line(1, r#"{"t":"Isrc","v":"US1"}"#, "Assert"),
+        raw_line(2, r#"{"t":"Live"}"#, "Assert"),
+        raw_line(3, r#"{"t":"Mood","v":null}"#, "Assert"),
+    ]
+}
+
 /// [`Val`] at schema version 1.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -108,8 +144,8 @@ impl SchemaVersion for ValV1 {
 
 /// A value type whose serialization does not round trip: `Note` has a
 /// field another writer sets but this type skips when serializing, and
-/// `Pitch` a float that reads back differently (as a float wrapper does
-/// when serde_json reads it back one ULP off).
+/// `Pitch` a float that reads back differently (written with `f32`
+/// precision).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "t", content = "v")]
 pub(super) enum Lossy {
@@ -305,6 +341,10 @@ pub(super) enum Item {
     /// An unknown attribute that is not opted in, as an integer or (if
     /// set) as a float, which a reader tells apart.
     Rating(Id, u8, bool, Operation),
+    /// An unknown attribute whose `v` is a float of [`PRECISE_FLOATS`] (by
+    /// index), which reads back as itself only if floats are read
+    /// correctly rounded.
+    Ratio(Id, usize, Operation),
     /// `Meta` with a key twice: `Val` rejects it, so a reader reads it as
     /// unknown, the key's last value kept.
     DupKey(Id, Operation),
@@ -393,6 +433,10 @@ impl Item {
                 let attr = format!("{{\"t\":\"Rating\",\"v\":{v}}}");
                 fact_line(e, &attr, &t0, "\"bob\"", *op)
             }
+            Item::Ratio(e, i, op) => {
+                let attr = format!("{{\"t\":\"Ratio\",\"v\":{}}}", PRECISE_FLOATS[*i]);
+                fact_line(e, &attr, &t0, "\"bob\"", *op)
+            }
             Item::DupKey(e, op) => fact_line(
                 e,
                 r#"{"t":"Meta","v":{"a":1,"a":1,"b":""}}"#,
@@ -437,6 +481,16 @@ impl Item {
 }
 
 pub(super) const IDS: [Id; 4] = [1, 2, 3, 4];
+
+/// Floats as Rust and serde_json write them (the shortest text that reads
+/// back as the float), most with 17 significant digits. The last one reads
+/// one ULP off without serde_json's `float_roundtrip`.
+pub(super) const PRECISE_FLOATS: [&str; 4] = [
+    "0.30000000000000004",
+    "1.0000000000000002",
+    "0.1",
+    "2.8992814028881753e233",
+];
 
 /// The elements a generated `Tags` set draws from.
 pub(super) const SET_ELEMENTS: [&str; 3] = ["a", "b", "é"];
@@ -485,6 +539,7 @@ pub(super) fn item() -> impl Strategy<Value = Item> {
         1 => (id(), 0..2u8, op()).prop_map(|(e, n, op)| Item::MoodWide(e, n, op)),
         2 => (id(), 0..2u8, any::<bool>(), op())
             .prop_map(|(e, s, float, op)| Item::Rating(e, s, float, op)),
+        1 => (id(), 0..PRECISE_FLOATS.len(), op()).prop_map(|(e, i, op)| Item::Ratio(e, i, op)),
         1 => (id(), op()).prop_map(|(e, op)| Item::DupKey(e, op)),
         3 => (id(), prop::collection::vec(0..SET_ELEMENTS.len(), 0..4), op())
             .prop_map(|(e, elements, op)| Item::SetForm(e, elements, op)),
@@ -644,4 +699,26 @@ fn the_reader_reads_the_lines_as_the_tests_expect() {
     );
     let bad_source = format!(r#"[1,{{"t":"Isrc","v":"US1"}},"{}",5,"Assert"]"#, ts(0));
     assert!(Open::from_line(&bad_source).is_err());
+    // A catch-all reads tags it does not know as known; a new variant
+    // takes its own tag.
+    let catch_all = |line: &str| {
+        let other = OpenFact::<Id, WithOther, String>::from_line(line.trim()).unwrap();
+        let next = OpenFact::<Id, WithOtherNext, String>::from_line(line.trim()).unwrap();
+        (other.value().clone(), next.value().clone())
+    };
+    let lines = catch_all_lines();
+    assert_eq!(
+        catch_all(&lines[1]),
+        (
+            Attr::Known(WithOther::Other),
+            Attr::Known(WithOtherNext::Live)
+        )
+    );
+    assert_eq!(
+        catch_all(&lines[2]),
+        (
+            Attr::Known(WithOther::Other),
+            Attr::Known(WithOtherNext::Other)
+        )
+    );
 }

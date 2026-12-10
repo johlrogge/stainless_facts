@@ -3,7 +3,7 @@
 use super::attr_lines::{
     assert, isrc, line, note_line, raw_line, read_as, render, retract, stream, stream_of, tag_of,
     tags, temp_stream, ts, Id, Item, Lossy, Mixed, Plain, Rendered, Stream, Val, ValC, ValLess,
-    ValNext, ValV1, IDS, PITCH,
+    ValNext, ValV1, WithOther, WithOtherNext, IDS, PITCH,
 };
 use super::{append, extended, file_len, pos, Wide, BIG};
 use crate::index::attr_line::probe;
@@ -193,9 +193,13 @@ fn aliases_are_one_value_under_the_serialized_tag() {
     assert_eq!(values(&index, "Isrc"), [known(isrc("US1"))]);
 
     // Opting in an alias matches nothing: tags are serialized names.
+    // The lines written under an alias are only recorded, for the
+    // re-check after a load.
     let by_alias = Index::build(&path, ["ISRC"]).unwrap();
     assert_eq!(by_alias.values("ISRC").unwrap().len(), 0);
-    assert_eq!(by_alias.indexed(), 0);
+    assert_eq!(by_alias.indexed(), 3);
+    assert_eq!(by_alias.0.entries.retagged, [p[0], p[2], p[4]]);
+    assert_eq!(index.0.entries.retagged, [p[0], p[2], p[4]]);
     assert!(matches!(
         by_alias.holders("ISRC", "US1").map(Iterator::count),
         Err(IndexError::NotIndexed { tag }) if tag == "Isrc"
@@ -385,8 +389,9 @@ fn values_whose_serialization_does_not_round_trip_index_as_the_reader_reads_them
 }
 
 /// A value the value type knows but that has no serialized tag (a bug in
-/// the value type) cannot be under an opted-in tag: the value index
-/// ignores it rather than fail, on build, update and load.
+/// the value type, or an untagged catch-all) cannot be under an opted-in
+/// tag: the value index only records its position for the re-check, on
+/// build, update and load, rather than fail.
 #[test]
 fn a_value_with_no_tag_does_not_break_the_value_index() {
     let lines = vec![
@@ -401,12 +406,13 @@ fn a_value_with_no_tag_does_not_break_the_value_index() {
         index.holders_of(&us1).unwrap().map(row).collect()
     };
     assert_eq!(holders(&index), vec![(2, true, vec![p[1]])]);
-    assert_eq!(index.indexed(), 1);
+    assert_eq!(index.indexed(), 3);
+    assert_eq!(index.0.entries.retagged, [p[0], p[2]]);
     assert!(index.skipped().is_empty());
 
     append(&path, raw_line(3, r#""y""#, "Assert").as_bytes());
     assert!(index.update(&path).unwrap().changed());
-    assert_eq!(index.indexed(), 1);
+    assert_eq!(index.indexed(), 4);
     let sidecar = dir.path().join("facts.stream.avet");
     index.save(&sidecar).unwrap();
     let mut loaded = ValueIndex::<Id, Mixed, String>::load(&sidecar, ["Isrc"]).unwrap();
@@ -701,7 +707,7 @@ fn sidecar_is_the_documented_json_object() {
             "source_type": std::any::type_name::<String>(),
             "schema_version": 0,
             "tags": SORTED_TAGS,
-            "decode_version": 1,
+            "decode_version": 2,
             "probe": probe(),
             "end": end,
             "anchor": {"len": end, "fnv1a64": fnv1a64(&bytes)},
@@ -714,6 +720,7 @@ fn sidecar_is_the_documented_json_object() {
                     ["Mood", [[{"t": "Mood", "v": 1}, false, [[4, true, [o(5)]]]]]],
                 ],
                 "unknown": [o(5)],
+                "retagged": [],
             },
         })
     );
@@ -785,7 +792,7 @@ fn golden_sidecar() -> String {
             r#"{{"format":"stainless-facts/value-index","version":1,"#,
             r#""entity_type":"{}","value_type":"{}","source_type":"{}","schema_version":0,"#,
             r#""tags":["Big","Flag","Isrc","Meta","Mood","Score","Tags"],"#,
-            r#""decode_version":1,"probe":"{{\"a\":{{\"x\":true,\"y\":null}},"#,
+            r#""decode_version":2,"probe":"{{\"a\":{{\"x\":true,\"y\":null}},"#,
             r#"\"b\":[1.0,-0.0,100.0,1.5e-7,0.30000000000000004,1.2345678901234568e29,1e21,\"é/\"]}}","#,
             r#""end":701,"anchor":{{"len":701,"fnv1a64":{}}},"#,
             r#""indexed":9,"skipped":[134],"#,
@@ -797,7 +804,7 @@ fn golden_sidecar() -> String {
             r#"["Big",[[{{"t":"Big","v":340282366920938463463374607431768211455}},true,[[4,true,[347]]]]]],"#,
             r#"["Flag",[[{{"t":"Flag"}},true,[[6,true,[510]]]]]],"#,
             r#"["Tags",[[{{"t":"Tags","v":["b","a","b"]}},true,[[8,true,[628]]]]]]],"#,
-            r#""unknown":[67,565]}}}}"#,
+            r#""unknown":[67,565],"retagged":[445]}}}}"#,
         ),
         std::any::type_name::<Id>(),
         std::any::type_name::<Val>(),
@@ -918,10 +925,10 @@ fn load_rejects_other_types_schema_version_tags_or_decoding() {
         &probe(),
     );
     assert_header_mismatch(
-        load_edited(|j| j["decode_version"] = 2.into()),
+        load_edited(|j| j["decode_version"] = 1.into()),
         "decode_version",
-        "2",
         "1",
+        "2",
     );
     let shuffled = load_edited_for(
         [
@@ -1266,6 +1273,86 @@ fn a_wider_entity_type_rebuilds_with_schema_changed() {
 /// decode. A stored unknown value of an opted-in tag that now decodes
 /// fails the load; a line of another tag is found by the first update
 /// after a load. Either way the index is rebuilt without a version bump.
+/// A catch-all variant reads a tag `V` does not know as known, so the line
+/// is not unknown; it is recorded as retagged, opted in or not, and a
+/// variant added for it rebuilds the index on the next update. Under
+/// [`WithOther`], `Live` and `Mood` are both `Other`, so the retract
+/// cancels the assert; under [`WithOtherNext`], `Live` is held.
+#[test]
+fn a_variant_added_beside_a_catch_all_rebuilds_with_schema_changed() {
+    let lines = vec![
+        raw_line(1, r#"{"t":"Isrc","v":"US1"}"#, "Assert"),
+        raw_line(2, r#"{"t":"Live"}"#, "Assert"),
+        raw_line(2, r#"{"t":"Mood","v":null}"#, "Retract"),
+    ];
+    let (_dir, path, p) = stream_of(&lines);
+    let relabelled = |index: &ValueIndex<Id, WithOther, String>| {
+        relabel(
+            &path,
+            index.sidecar_bytes().unwrap(),
+            "value_type",
+            std::any::type_name::<WithOther>(),
+            std::any::type_name::<WithOtherNext>(),
+        );
+    };
+    // Not opted in: only the positions are recorded; the update finds
+    // them.
+    let index = ValueIndex::<Id, WithOther, String>::build(&path, ["Isrc"]).unwrap();
+    assert!(index.0.entries.unknown.is_empty());
+    assert_eq!(index.0.entries.retagged, [p[1], p[2]]);
+    relabelled(&index);
+    let mut next =
+        ValueIndex::<Id, WithOtherNext, String>::load(Index::sidecar_path(&path), ["Isrc"])
+            .unwrap();
+    assert_eq!(
+        next.update(&path).unwrap(),
+        Update::Rebuilt {
+            reason: Staleness::SchemaChanged { at: p[1] },
+            // `Live` is now under its own tag, which is not opted in.
+            indexed: 2,
+            skipped: 0
+        }
+    );
+    assert_eq!(
+        next,
+        ValueIndex::<Id, WithOtherNext, String>::build(&path, ["Isrc"]).unwrap()
+    );
+    assert_eq!(next.0.entries.retagged, [p[2]]);
+
+    // `Other` opted in: recorded as well, and its stored value (the text of
+    // the `Live` line) no longer serializes under `Other`, so the load
+    // fails.
+    let tags = ["Isrc", "Live", "Other"];
+    let index = ValueIndex::<Id, WithOther, String>::build(&path, tags).unwrap();
+    assert_eq!(index.0.entries.retagged, [p[1], p[2]]);
+    relabelled(&index);
+    let loaded = ValueIndex::<Id, WithOtherNext, String>::load(Index::sidecar_path(&path), tags);
+    assert!(
+        matches!(loaded, Err(IndexError::Stale(Staleness::SchemaChanged { at })) if at == p[1]),
+        "{loaded:?}"
+    );
+    let (next, _) = ValueIndex::<Id, WithOtherNext, String>::open_or_build(&path, tags).unwrap();
+    assert_eq!(
+        next,
+        ValueIndex::<Id, WithOtherNext, String>::build(&path, tags).unwrap()
+    );
+
+    // Still a catch-all line to the new type: checked once, no rebuild.
+    let (_dir, path, _) = stream_of(&[lines[0].clone(), lines[2].clone()]);
+    let index = ValueIndex::<Id, WithOther, String>::build(&path, ["Isrc"]).unwrap();
+    relabel(
+        &path,
+        index.sidecar_bytes().unwrap(),
+        "value_type",
+        std::any::type_name::<WithOther>(),
+        std::any::type_name::<WithOtherNext>(),
+    );
+    let mut next =
+        ValueIndex::<Id, WithOtherNext, String>::load(Index::sidecar_path(&path), ["Isrc"])
+            .unwrap();
+    assert_eq!(next.update(&path).unwrap(), extended(0, 0, false));
+}
+
 #[test]
 fn an_added_variant_rebuilds_with_schema_changed() {
     let lines = vec![
@@ -1797,6 +1884,7 @@ fn every_item_kind_is_generated() {
         | Item::Mood(..)
         | Item::MoodWide(..)
         | Item::Rating(..)
+        | Item::Ratio(..)
         | Item::DupKey(..)
         | Item::SetForm(..)
         | Item::MetaC(..)
